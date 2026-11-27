@@ -2996,4 +2996,195 @@ app.get('/api/audit-logs/export-all', async (c) => {
   }
 });
 
+// =========================================================================
+// === DRI NU DISBURSEMENT TRACKING ENDPOINTS (irNuDisbursement) ===
+// =========================================================================
+
+async function ensureNuDisbursementTable(db: any) {
+  await db.prepare(`
+    CREATE TABLE IF NOT EXISTS irNuDisbursement (
+      id TEXT PRIMARY KEY,
+      researcherName TEXT NOT NULL,
+      articleTitle TEXT NOT NULL,
+      department TEXT,
+      submissionDate TEXT,
+      claimType TEXT,
+      status TEXT,
+      approvedDate TEXT,
+      paymentDate TEXT,
+      rewardAmount REAL DEFAULT 0,
+      pageChargeAmount REAL DEFAULT 0,
+      totalAmount REAL DEFAULT 0,
+      fiscalYear INTEGER,
+      matchedFacultyTrackingNo TEXT,
+      facultyTrackingNo TEXT,
+      facultyStatus TEXT,
+      disbursementVoucherNo TEXT,
+      facultyPaymentDate TEXT,
+      facultyRewardAmount REAL DEFAULT 0,
+      facultyPageChargeAmount REAL DEFAULT 0,
+      facultyTotalAmount REAL DEFAULT 0,
+      nuDisbursementVoucherNo TEXT,
+      isNuPaidConfirmed INTEGER DEFAULT 0,
+      fileDownloadUrl TEXT,
+      notes TEXT,
+      createdAt TEXT,
+      updatedAt TEXT
+    )
+  `).run();
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_nu_disb_fy ON irNuDisbursement (fiscalYear)').run().catch(() => {});
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_nu_disb_tracking ON irNuDisbursement (matchedFacultyTrackingNo)').run().catch(() => {});
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_nu_disb_subdate ON irNuDisbursement (submissionDate DESC)').run().catch(() => {});
+}
+
+// 1. Get all NU Disbursement Records
+app.get('/api/nu-disbursements', async (c) => {
+  try {
+    await ensureNuDisbursementTable(c.env.DB);
+    const { results } = await c.env.DB.prepare(
+      'SELECT * FROM irNuDisbursement ORDER BY submissionDate DESC, createdAt DESC'
+    ).all();
+
+    const parsed = (results || []).map((r: any) => ({
+      ...r,
+      isNuPaidConfirmed: Boolean(r.isNuPaidConfirmed),
+      rewardAmount: Number(r.rewardAmount) || 0,
+      pageChargeAmount: Number(r.pageChargeAmount) || 0,
+      totalAmount: Number(r.totalAmount) || 0,
+      facultyRewardAmount: r.facultyRewardAmount !== null ? Number(r.facultyRewardAmount) : undefined,
+      facultyPageChargeAmount: r.facultyPageChargeAmount !== null ? Number(r.facultyPageChargeAmount) : undefined,
+      facultyTotalAmount: r.facultyTotalAmount !== null ? Number(r.facultyTotalAmount) : undefined,
+    }));
+
+    c.header('Cache-Control', 'no-cache, no-store, must-revalidate');
+    return c.json(parsed);
+  } catch (e: any) {
+    return c.json({ error: e.message }, 500);
+  }
+});
+
+// 2. Upsert single or bulk NU Disbursement Records
+app.post('/api/nu-disbursements', async (c) => {
+  try {
+    await ensureNuDisbursementTable(c.env.DB);
+    const body = await c.req.json();
+    const records: any[] = Array.isArray(body)
+      ? body
+      : Array.isArray(body?.records)
+      ? body.records
+      : [body];
+
+    const valid = records.filter((r) => r && r.id && r.articleTitle);
+    if (valid.length === 0) {
+      return c.json({ error: 'No valid disbursement records provided' }, 400);
+    }
+
+    const nowDate = new Date().toISOString().split('T')[0];
+    const stmt = c.env.DB.prepare(`
+      INSERT OR REPLACE INTO irNuDisbursement (
+        id, researcherName, articleTitle, department, submissionDate, claimType, status,
+        approvedDate, paymentDate, rewardAmount, pageChargeAmount, totalAmount, fiscalYear,
+        matchedFacultyTrackingNo, facultyTrackingNo, facultyStatus, disbursementVoucherNo,
+        facultyPaymentDate, facultyRewardAmount, facultyPageChargeAmount, facultyTotalAmount,
+        nuDisbursementVoucherNo, isNuPaidConfirmed, fileDownloadUrl, notes, createdAt, updatedAt
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const stmts = valid.map((r) =>
+      stmt.bind(
+        String(r.id),
+        String(r.researcherName || ''),
+        String(r.articleTitle || ''),
+        r.department || 'คณะแพทยศาสตร์',
+        r.submissionDate || '',
+        r.claimType || 'รางวัลการตีพิมพ์',
+        r.status || 'อยู่ระหว่างการจัดส่งเอกสาร',
+        r.approvedDate || null,
+        r.paymentDate || null,
+        Number(r.rewardAmount) || 0,
+        Number(r.pageChargeAmount) || 0,
+        Number(r.totalAmount) || 0,
+        r.fiscalYear ? Number(r.fiscalYear) : 2570,
+        r.matchedFacultyTrackingNo || null,
+        r.facultyTrackingNo || null,
+        r.facultyStatus || null,
+        r.disbursementVoucherNo || null,
+        r.facultyPaymentDate || null,
+        r.facultyRewardAmount !== undefined && r.facultyRewardAmount !== null ? Number(r.facultyRewardAmount) : null,
+        r.facultyPageChargeAmount !== undefined && r.facultyPageChargeAmount !== null ? Number(r.facultyPageChargeAmount) : null,
+        r.facultyTotalAmount !== undefined && r.facultyTotalAmount !== null ? Number(r.facultyTotalAmount) : null,
+        r.nuDisbursementVoucherNo || null,
+        r.isNuPaidConfirmed ? 1 : 0,
+        r.fileDownloadUrl || null,
+        r.notes || null,
+        r.createdAt || nowDate,
+        r.updatedAt || nowDate
+      )
+    );
+
+    // Execute in chunks of 50 to stay well within D1 batch limits
+    for (let i = 0; i < stmts.length; i += 50) {
+      await c.env.DB.batch(stmts.slice(i, i + 50));
+    }
+
+    return c.json({ status: 'synced', count: valid.length });
+  } catch (e: any) {
+    return c.json({ error: e.message }, 500);
+  }
+});
+
+// 3. Update single NU Disbursement Record by ID
+app.put('/api/nu-disbursements/:id', async (c) => {
+  try {
+    await ensureNuDisbursementTable(c.env.DB);
+    const id = c.req.param('id');
+    const r = await c.req.json();
+    const nowDate = new Date().toISOString().split('T')[0];
+
+    await c.env.DB.prepare(`
+      INSERT OR REPLACE INTO irNuDisbursement (
+        id, researcherName, articleTitle, department, submissionDate, claimType, status,
+        approvedDate, paymentDate, rewardAmount, pageChargeAmount, totalAmount, fiscalYear,
+        matchedFacultyTrackingNo, facultyTrackingNo, facultyStatus, disbursementVoucherNo,
+        facultyPaymentDate, facultyRewardAmount, facultyPageChargeAmount, facultyTotalAmount,
+        nuDisbursementVoucherNo, isNuPaidConfirmed, fileDownloadUrl, notes, createdAt, updatedAt
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      id,
+      String(r.researcherName || ''),
+      String(r.articleTitle || ''),
+      r.department || 'คณะแพทยศาสตร์',
+      r.submissionDate || '',
+      r.claimType || 'รางวัลการตีพิมพ์',
+      r.status || 'อยู่ระหว่างการจัดส่งเอกสาร',
+      r.approvedDate || null,
+      r.paymentDate || null,
+      Number(r.rewardAmount) || 0,
+      Number(r.pageChargeAmount) || 0,
+      Number(r.totalAmount) || 0,
+      r.fiscalYear ? Number(r.fiscalYear) : 2570,
+      r.matchedFacultyTrackingNo || null,
+      r.facultyTrackingNo || null,
+      r.facultyStatus || null,
+      r.disbursementVoucherNo || null,
+      r.facultyPaymentDate || null,
+      r.facultyRewardAmount !== undefined && r.facultyRewardAmount !== null ? Number(r.facultyRewardAmount) : null,
+      r.facultyPageChargeAmount !== undefined && r.facultyPageChargeAmount !== null ? Number(r.facultyPageChargeAmount) : null,
+      r.facultyTotalAmount !== undefined && r.facultyTotalAmount !== null ? Number(r.facultyTotalAmount) : null,
+      r.nuDisbursementVoucherNo || null,
+      r.isNuPaidConfirmed ? 1 : 0,
+      r.fileDownloadUrl || null,
+      r.notes || null,
+      r.createdAt || nowDate,
+      nowDate
+    ).run();
+
+    return c.json({ status: 'updated', id });
+  } catch (e: any) {
+    return c.json({ error: e.message }, 500);
+  }
+});
+
 export default app;
