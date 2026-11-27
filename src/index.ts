@@ -795,6 +795,67 @@ app.get('/api/funding-status', async (c) => {
 
 // === REWARD APPLICATIONS ENDPOINTS (Med NU Research Reward System) ===
 
+let rewardSchemaInitialized = false;
+
+async function ensureRewardSchemaAndIndexes(db: D1Database) {
+  if (rewardSchemaInitialized) return;
+  await db.prepare('ALTER TABLE irRewardApplication ADD COLUMN applicantUserId TEXT').run().catch(() => {});
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_reward_app_fy_status ON irRewardApplication (fiscalYear, status)').run().catch(() => {});
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_reward_app_email ON irRewardApplication (email)').run().catch(() => {});
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_reward_app_user_id ON irRewardApplication (applicantUserId)').run().catch(() => {});
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_reward_app_tracking ON irRewardApplication (trackingNo)').run().catch(() => {});
+
+  // Dedicated Attachment & Transfer Slip Blob Table (avoids bloating main irRewardApplication rows)
+  await db.prepare(`
+    CREATE TABLE IF NOT EXISTS irRewardAttachmentBlob (
+      id TEXT PRIMARY KEY,
+      applicationId TEXT NOT NULL,
+      category TEXT DEFAULT 'general',
+      fileName TEXT NOT NULL,
+      mimeType TEXT NOT NULL,
+      sizeBytes INTEGER NOT NULL,
+      dataBase64 TEXT NOT NULL,
+      uploadedBy TEXT,
+      createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `).run().catch(() => {});
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_reward_blob_app ON irRewardAttachmentBlob (applicationId)').run().catch(() => {});
+
+  // Auto-backfill applicantUserId for existing applications with matching email in irUser
+  await db.prepare(`
+    UPDATE irRewardApplication
+    SET applicantUserId = (
+      SELECT u.id FROM irUser u
+      WHERE LOWER(TRIM(u.email)) = LOWER(TRIM(irRewardApplication.email))
+        AND (u.isDeleted = 0 OR u.isDeleted IS NULL)
+      LIMIT 1
+    )
+    WHERE applicantUserId IS NULL AND email IS NOT NULL AND TRIM(email) != ''
+  `).run().catch(() => {});
+
+  rewardSchemaInitialized = true;
+}
+
+async function resolveUserIdByEmailOrName(db: D1Database, email?: string, name?: string): Promise<string | null> {
+  if (email && email.trim()) {
+    const byEmail: any = await db.prepare(
+      `SELECT id FROM irUser WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) AND (isDeleted = 0 OR isDeleted IS NULL) LIMIT 1`
+    ).bind(email.trim()).first();
+    if (byEmail?.id) return String(byEmail.id);
+  }
+  if (name && name.trim()) {
+    const cleanName = name.trim();
+    const byName: any = await db.prepare(
+      `SELECT id FROM irUser
+       WHERE (LOWER(TRIM(name)) = LOWER(TRIM(?)) OR LOWER(TRIM(shortNameEn)) = LOWER(TRIM(?)))
+         AND (isDeleted = 0 OR isDeleted IS NULL)
+       LIMIT 1`
+    ).bind(cleanName, cleanName).first();
+    if (byName?.id) return String(byName.id);
+  }
+  return null;
+}
+
 // 1. Duplicate & Previous Claim Check Endpoint (Authenticated @nu.ac.th users only)
 app.get('/api/rewards/check-duplicate', async (c) => {
   try {
@@ -968,6 +1029,7 @@ app.get('/api/rewards', async (c) => {
       return c.json({ error: authRes.error }, authRes.status);
     }
     const ctx = authRes.context;
+    await ensureRewardSchemaAndIndexes(c.env.DB);
 
     const fiscalYear = c.req.query('fiscalYear');
     let query = `SELECT * FROM irRewardApplication`;
@@ -1026,11 +1088,14 @@ app.post('/api/rewards', async (c) => {
     const ctx = authRes.context;
 
     const rawBody = await c.req.json();
+    await ensureRewardSchemaAndIndexes(c.env.DB);
     const validation = validateAndNormalizeApplicationCreate(ctx, rawBody);
     if (!validation.ok) {
       return c.json({ error: validation.error }, validation.status);
     }
     const body = validation.normalized;
+    const resolvedApplicantUserId =
+      body.applicantUserId || (await resolveUserIdByEmailOrName(c.env.DB, body.email, body.applicantName));
     let {
       id = `app-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
       trackingNo,
@@ -1119,7 +1184,7 @@ app.post('/api/rewards', async (c) => {
     if (existingRecord) {
       await c.env.DB.prepare(`
         UPDATE irRewardApplication SET
-          trackingNo = ?, fiscalYear = ?, applicantName = ?, academicPosition = ?, department = ?, phone = ?, email = ?,
+          trackingNo = ?, fiscalYear = ?, applicantUserId = COALESCE(?, applicantUserId), applicantName = ?, academicPosition = ?, department = ?, phone = ?, email = ?,
           bankName = ?, bankAccountNo = ?, idCardNo = ?, pdpaConsentAccepted = ?, pdpaConsentDate = ?,
           requestType = ?, articleTitle = ?, journalName = ?, journalScope = ?, databaseName = ?, quartile = ?, isTier1Top10 = ?,
           authorRole = ?, articleType = ?, issn = ?, doi = ?, volumeIssue = ?, publishedDate = ?,
@@ -1127,7 +1192,7 @@ app.post('/api/rewards', async (c) => {
           currentStep = ?, status = ?, timelineJson = ?, attachmentsJson = ?, isOnlineReviewComplete = ?, deptCode = ?, docRunningNo = ?, officialDocDate = ?, disbursementDocRunningNo = ?, disbursementOfficialDocDate = ?, disbursementInternalDocNo = ?, databaseYear = ?, vol = ?, no = ?, publishMonth = ?, publishYear = ?, pages = ?, updatedAt = datetime('now')
         WHERE id = ?
       `).bind(
-        resolvedTrackingNo, Number(fiscalYear) || 2570, applicantName, academicPosition, department, phone, email,
+        resolvedTrackingNo, Number(fiscalYear) || 2570, resolvedApplicantUserId, applicantName, academicPosition, department, phone, email,
         bankName, bankAccountNo, idCardNo, pdpaConsentAccepted ? 1 : 0, pdpaConsentDate,
         requestType, articleTitle, journalName, journalScope, resolvedDatabase, quartile, isTier1Top10 ? 1 : 0,
         authorRole, articleType, issn, doi, volumeIssue, publishedDate,
@@ -1136,19 +1201,19 @@ app.post('/api/rewards', async (c) => {
         isOnlineReviewComplete ? 1 : 0, deptCode, docRunningNo, officialDocDate, disbursementDocRunningNo, disbursementOfficialDocDate, disbursementInternalDocNo, databaseYear, vol, no, publishMonth, publishYear, pages,
         id
       ).run();
-      return c.json({ status: 'updated', id, trackingNo: resolvedTrackingNo }, 200);
+      return c.json({ status: 'updated', id, trackingNo: resolvedTrackingNo, applicantUserId: resolvedApplicantUserId }, 200);
     }
 
     await c.env.DB.prepare(`
       INSERT INTO irRewardApplication (
-        id, trackingNo, fiscalYear, applicantName, academicPosition, department, phone, email,
+        id, trackingNo, fiscalYear, applicantUserId, applicantName, academicPosition, department, phone, email,
         bankName, bankAccountNo, idCardNo, pdpaConsentAccepted, pdpaConsentDate,
         requestType, articleTitle, journalName, journalScope, databaseName, quartile, isTier1Top10,
         authorRole, articleType, issn, doi, volumeIssue, publishedDate,
         claimedRewardAmount, claimedPageChargeAmount, approvedPageChargeAmount, totalClaimedAmount,
         currentStep, status, timelineJson, attachmentsJson, isOnlineReviewComplete, deptCode, docRunningNo, officialDocDate, disbursementDocRunningNo, disbursementOfficialDocDate, disbursementInternalDocNo, databaseYear, vol, no, publishMonth, publishYear, pages, createdAt, updatedAt
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
@@ -1159,6 +1224,7 @@ app.post('/api/rewards', async (c) => {
       id,
       resolvedTrackingNo,
       Number(fiscalYear) || 2570,
+      resolvedApplicantUserId,
       applicantName ?? '',
       academicPosition ?? '',
       department ?? '',
@@ -1229,12 +1295,18 @@ app.put('/api/rewards/:id', async (c) => {
       return c.json({ error: `ไม่พบรายการคำขอรหัส ${id} ในฐานข้อมูล D1` }, 404);
     }
 
+    await ensureRewardSchemaAndIndexes(c.env.DB);
     const rawBody = await c.req.json();
     const validation = validateAndNormalizeApplicationUpdate(ctx, existingRow, rawBody);
     if (!validation.ok) {
       return c.json({ error: validation.error }, validation.status);
     }
     const body = validation.normalized;
+    const resolvedApplicantUserId =
+      body.applicantUserId ??
+      (body.email || body.applicantName
+        ? await resolveUserIdByEmailOrName(c.env.DB, body.email ?? existingRow.email, body.applicantName ?? existingRow.applicantName)
+        : undefined);
 
     const {
       trackingNo,
@@ -1302,6 +1374,7 @@ app.put('/api/rewards/:id', async (c) => {
 
     if (trackingNo !== undefined) { updates.push('trackingNo = ?'); params.push(trackingNo); }
     if (fiscalYear !== undefined) { updates.push('fiscalYear = ?'); params.push(Number(fiscalYear)); }
+    if (resolvedApplicantUserId) { updates.push('applicantUserId = ?'); params.push(resolvedApplicantUserId); }
     if (applicantName !== undefined) { updates.push('applicantName = ?'); params.push(applicantName); }
     if (academicPosition !== undefined) { updates.push('academicPosition = ?'); params.push(academicPosition); }
     if (department !== undefined) { updates.push('department = ?'); params.push(department); }
@@ -1405,7 +1478,255 @@ app.delete('/api/rewards/:id', async (c) => {
     }
 
     await c.env.DB.prepare(`DELETE FROM irRewardApplication WHERE id = ?`).bind(id).run();
+    await c.env.DB.prepare(`DELETE FROM irRewardAttachmentBlob WHERE applicationId = ?`).bind(id).run().catch(() => {});
     return c.json({ status: 'deleted', id });
+  } catch (e: any) {
+    return c.json({ error: e.message }, 500);
+  }
+});
+
+// 6. Admin: Reconcile & Backfill applicantUserId / researcherUserId Foreign Keys across D1
+app.post('/api/rewards/reconcile-user-ids', async (c) => {
+  try {
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
+    if (!authRes.context.realActor.roles.includes('admin')) {
+      return c.json({ error: 'เฉพาะผู้ดูแลระบบ (Admin) เท่านั้นที่สั่งเชื่อมโยง Foreign Key ทั้งฐานข้อมูลได้' }, 403);
+    }
+
+    await ensureRewardSchemaAndIndexes(c.env.DB);
+    await ensureNuDisbursementTable(c.env.DB);
+
+    const { results: users } = await c.env.DB.prepare(
+      `SELECT id, name, email, shortNameEn, aliasesJson FROM irUser WHERE isDeleted = 0 OR isDeleted IS NULL`
+    ).all();
+    const userList: any[] = users || [];
+
+    const matchUser = (email?: string, rawName?: string): string | null => {
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      if (cleanEmail) {
+        const byEmail = userList.find((u) => String(u.email || '').trim().toLowerCase() === cleanEmail);
+        if (byEmail) return byEmail.id;
+      }
+      const cleanName = String(rawName || '').trim().toLowerCase();
+      if (!cleanName) return null;
+      for (const u of userList) {
+        const uName = String(u.name || '').trim().toLowerCase();
+        const uShort = String(u.shortNameEn || '').trim().toLowerCase();
+        if (uName === cleanName || (uShort && uShort === cleanName)) return u.id;
+        if (uName && (uName.includes(cleanName) || cleanName.includes(uName)) && cleanName.length >= 6) {
+          return u.id;
+        }
+        if (u.aliasesJson) {
+          try {
+            const al = JSON.parse(u.aliasesJson);
+            if (Array.isArray(al) && al.some((a: any) => String(a.shortName || a || '').trim().toLowerCase() === cleanName)) {
+              return u.id;
+            }
+          } catch {}
+        }
+      }
+      return null;
+    };
+
+    const { results: apps } = await c.env.DB.prepare(
+      `SELECT id, trackingNo, email, applicantName, applicantUserId FROM irRewardApplication`
+    ).all();
+    let linkedApplications = 0;
+    const trackingToUserId = new Map<string, string>();
+
+    for (const a of (apps || []) as any[]) {
+      const matchedId = matchUser(a.email, a.applicantName);
+      if (matchedId) {
+        if (a.trackingNo) trackingToUserId.set(String(a.trackingNo), matchedId);
+        if (a.applicantUserId !== matchedId) {
+          await c.env.DB.prepare(`UPDATE irRewardApplication SET applicantUserId = ? WHERE id = ?`)
+            .bind(matchedId, a.id)
+            .run();
+          linkedApplications++;
+        }
+      }
+    }
+
+    const { results: nuRows } = await c.env.DB.prepare(
+      `SELECT id, researcherName, matchedFacultyTrackingNo, researcherUserId FROM irNuDisbursement`
+    ).all();
+    let linkedNuDisbursements = 0;
+
+    for (const nr of (nuRows || []) as any[]) {
+      const viaTracking = nr.matchedFacultyTrackingNo ? trackingToUserId.get(String(nr.matchedFacultyTrackingNo)) : null;
+      const matchedId = viaTracking || matchUser(undefined, nr.researcherName);
+      if (matchedId && nr.researcherUserId !== matchedId) {
+        await c.env.DB.prepare(`UPDATE irNuDisbursement SET researcherUserId = ? WHERE id = ?`)
+          .bind(matchedId, nr.id)
+          .run();
+        linkedNuDisbursements++;
+      }
+    }
+
+    return c.json({
+      status: 'reconciled',
+      linkedApplications,
+      linkedNuDisbursements,
+    });
+  } catch (e: any) {
+    return c.json({ error: e.message }, 500);
+  }
+});
+
+// 7. Upload Attachment or Payment Transfer Slip (Stored in dedicated irRewardAttachmentBlob table)
+app.post('/api/rewards/:id/attachments', async (c) => {
+  try {
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
+    const ctx = authRes.context;
+    await ensureRewardSchemaAndIndexes(c.env.DB);
+
+    const appId = c.req.param('id');
+    const appRow: any = await c.env.DB.prepare(
+      `SELECT id, email, applicantName, department, attachmentsJson FROM irRewardApplication WHERE id = ? LIMIT 1`
+    ).bind(appId).first();
+
+    if (!appRow) {
+      return c.json({ error: 'ไม่พบคำขอที่ต้องการแนบไฟล์' }, 404);
+    }
+
+    const isOwner = isApplicationOwnedByActor(ctx.effectiveUser, appRow);
+    const isSameDept = isSameDepartmentServer(ctx.effectiveUser.department, appRow.department);
+    const body = await c.req.json();
+    const {
+      category = 'general',
+      title = 'เอกสารแนบ',
+      fileName,
+      mimeType = 'application/pdf',
+      dataBase64,
+    } = body;
+
+    if (!fileName || !dataBase64) {
+      return c.json({ error: 'กรุณาระบุชื่อไฟล์และข้อมูลไฟล์ (fileName, dataBase64)' }, 400);
+    }
+
+    // Transfer slip upload restricted to finance or admin
+    if (category === 'transfer_slip' && ctx.effectiveRole !== 'finance' && ctx.effectiveRole !== 'admin') {
+      return c.json({ error: 'เฉพาะเจ้าหน้าที่การเงินหรือผู้ดูแลระบบเท่านั้นที่แนบสลิปโอนเงินได้' }, 403);
+    }
+
+    if (
+      ctx.effectiveRole === 'researcher' && !isOwner
+    ) {
+      return c.json({ error: 'สิทธิ์ไม่เพียงพอในการแนบไฟล์ให้คำขอของผู้อื่น' }, 403);
+    }
+    if (ctx.effectiveRole === 'dept_secretary' && !isOwner && !isSameDept) {
+      return c.json({ error: 'เลขาภาควิชาสามารถแนบไฟล์ได้เฉพาะคำขอในภาควิชาเดียวกันเท่านั้น' }, 403);
+    }
+
+    // Clean data URL prefix if present
+    const cleanBase64 = String(dataBase64).includes(',')
+      ? String(dataBase64).split(',')[1]
+      : String(dataBase64);
+    const sizeBytes = Math.floor((cleanBase64.length * 3) / 4);
+    if (sizeBytes > 2 * 1024 * 1024) {
+      return c.json({ error: 'ขนาดไฟล์เกินกำหนด 2 MB กรุณาย่อขนาดภาพหรือไฟล์ PDF ก่อนอัปโหลด' }, 400);
+    }
+
+    const fileId = `file-${crypto.randomUUID()}`;
+    await c.env.DB.prepare(`
+      INSERT INTO irRewardAttachmentBlob (id, applicationId, category, fileName, mimeType, sizeBytes, dataBase64, uploadedBy, createdAt)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    `).bind(
+      fileId,
+      appId,
+      category,
+      fileName,
+      mimeType,
+      sizeBytes,
+      cleanBase64,
+      ctx.realActor.email
+    ).run();
+
+    const fileUrl = `https://iram-backend.tinnakornh.workers.dev/api/rewards/files/${fileId}`;
+
+    // Append metadata to attachmentsJson (and paymentTransferSlipUrl if transfer_slip)
+    let attachments: any[] = [];
+    try {
+      attachments = appRow.attachmentsJson ? JSON.parse(appRow.attachmentsJson) : [];
+    } catch {}
+    const today = new Date().toISOString().split('T')[0];
+    const attachmentEntry = {
+      id: fileId,
+      title: category === 'transfer_slip' ? 'หลักฐานสลิปการโอนเงิน' : title,
+      type: category === 'transfer_slip' ? 'transfer_slip' : category,
+      fileUrl,
+      fileName,
+      fileSize: `${Math.max(1, Math.round(sizeBytes / 1024))} KB`,
+      uploadedAt: today,
+      verified: category === 'transfer_slip' || ctx.effectiveRole === 'coordinator' || ctx.effectiveRole === 'admin',
+    };
+    const nextAttachments = [
+      ...attachments.filter((a: any) => (category === 'transfer_slip' ? a.type !== 'transfer_slip' : true)),
+      attachmentEntry,
+    ];
+
+    if (category === 'transfer_slip') {
+      await c.env.DB.prepare(
+        `UPDATE irRewardApplication SET paymentTransferSlipUrl = ?, attachmentsJson = ?, updatedAt = datetime('now') WHERE id = ?`
+      ).bind(fileUrl, JSON.stringify(nextAttachments), appId).run();
+    } else {
+      await c.env.DB.prepare(
+        `UPDATE irRewardApplication SET attachmentsJson = ?, updatedAt = datetime('now') WHERE id = ?`
+      ).bind(JSON.stringify(nextAttachments), appId).run();
+    }
+
+    return c.json({
+      status: 'uploaded',
+      fileId,
+      fileUrl,
+      attachment: attachmentEntry,
+    });
+  } catch (e: any) {
+    return c.json({ error: e.message }, 500);
+  }
+});
+
+// 8. Download / View Protected Attachment or Transfer Slip (RBAC & PDPA Protected)
+app.get('/api/rewards/files/:fileId', async (c) => {
+  try {
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
+    await ensureRewardSchemaAndIndexes(c.env.DB);
+
+    const fileId = c.req.param('fileId');
+    const fileRow: any = await c.env.DB.prepare(
+      `SELECT b.*, a.email, a.applicantName, a.department, a.status
+       FROM irRewardAttachmentBlob b
+       JOIN irRewardApplication a ON b.applicationId = a.id
+       WHERE b.id = ? LIMIT 1`
+    ).bind(fileId).first();
+
+    if (!fileRow) {
+      return c.json({ error: 'ไม่พบไฟล์เอกสารที่ระบุ' }, 404);
+    }
+
+    if (!canActorViewApplicationRow(authRes.context, fileRow)) {
+      return c.json({ error: 'สิทธิ์ไม่เพียงพอในการเปิดดูไฟล์แนบนี้' }, 403);
+    }
+
+    return c.json({
+      id: fileRow.id,
+      applicationId: fileRow.applicationId,
+      category: fileRow.category,
+      fileName: fileRow.fileName,
+      mimeType: fileRow.mimeType,
+      sizeBytes: fileRow.sizeBytes,
+      dataUrl: `data:${fileRow.mimeType};base64,${fileRow.dataBase64}`,
+      createdAt: fileRow.createdAt,
+    });
   } catch (e: any) {
     return c.json({ error: e.message }, 500);
   }
@@ -2851,17 +3172,19 @@ app.post('/api/line/push-milestone', async (c) => {
 });
 
 // =========================================================================
-// === AUDIT LOG ENDPOINTS & RETENTION ENGINE ===
+// === AUDIT LOG ENDPOINTS & RETENTION ENGINE (Isolated irRewardAuditLog) ===
 // =========================================================================
 
 const REWARD_LOG_SCOPE = "(systemName = 'iram-reward-system' OR userId IS NOT NULL)";
+let rewardAuditTableInitialized = false;
 
 async function ensureAuditLogTable(db: any) {
+  // 1. Dedicated isolated table for iram-reward-system (prevents contention with iram-services)
   await db.prepare(`
-    CREATE TABLE IF NOT EXISTS irAuditLog (
+    CREATE TABLE IF NOT EXISTS irRewardAuditLog (
       id TEXT PRIMARY KEY,
       timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-      systemName TEXT,
+      systemName TEXT DEFAULT 'iram-reward-system',
       userId TEXT,
       userName TEXT,
       userRole TEXT,
@@ -2878,29 +3201,28 @@ async function ensureAuditLogTable(db: any) {
     )
   `).run();
 
-  // Self-healing schema migration for existing D1 databases
-  const alterColumns = [
-    'ALTER TABLE irAuditLog ADD COLUMN systemName TEXT',
-    'ALTER TABLE irAuditLog ADD COLUMN userId TEXT',
-    'ALTER TABLE irAuditLog ADD COLUMN userName TEXT',
-    'ALTER TABLE irAuditLog ADD COLUMN userRole TEXT',
-    'ALTER TABLE irAuditLog ADD COLUMN targetType TEXT',
-    'ALTER TABLE irAuditLog ADD COLUMN targetId TEXT',
-    'ALTER TABLE irAuditLog ADD COLUMN details TEXT',
-    'ALTER TABLE irAuditLog ADD COLUMN ipAddress TEXT',
-    'ALTER TABLE irAuditLog ADD COLUMN tableName TEXT',
-    'ALTER TABLE irAuditLog ADD COLUMN recordId TEXT',
-    'ALTER TABLE irAuditLog ADD COLUMN performedBy TEXT',
-    'ALTER TABLE irAuditLog ADD COLUMN oldData TEXT',
-    'ALTER TABLE irAuditLog ADD COLUMN newData TEXT'
-  ];
-  for (const alter of alterColumns) {
-    await db.prepare(alter).run().catch(() => {});
-  }
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_reward_audit_target ON irRewardAuditLog (targetId)').run().catch(() => {});
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_reward_audit_ts ON irRewardAuditLog (timestamp DESC)').run().catch(() => {});
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_reward_audit_action_ts ON irRewardAuditLog (action, timestamp DESC)').run().catch(() => {});
 
-  await db.prepare('CREATE INDEX IF NOT EXISTS idx_audit_log_target ON irAuditLog (targetId)').run().catch(() => {});
-  await db.prepare('CREATE INDEX IF NOT EXISTS idx_audit_log_timestamp ON irAuditLog (timestamp DESC)').run().catch(() => {});
-  await db.prepare('CREATE INDEX IF NOT EXISTS idx_audit_log_system_ts ON irAuditLog (systemName, timestamp DESC)').run().catch(() => {});
+  if (!rewardAuditTableInitialized) {
+    // One-time safe migration of existing reward logs from legacy shared irAuditLog table
+    const existingCnt: any = await db.prepare('SELECT COUNT(*) as cnt FROM irRewardAuditLog').first().catch(() => ({ cnt: 0 }));
+    if ((existingCnt?.cnt || 0) === 0) {
+      await db.prepare(`
+        INSERT OR IGNORE INTO irRewardAuditLog (
+          id, timestamp, systemName, userId, userName, userRole, action,
+          targetType, targetId, details, ipAddress, tableName, recordId, performedBy, oldData, newData
+        )
+        SELECT
+          id, timestamp, 'iram-reward-system', userId, userName, userRole, action,
+          targetType, targetId, details, ipAddress, tableName, recordId, performedBy, oldData, newData
+        FROM irAuditLog
+        WHERE ${REWARD_LOG_SCOPE}
+      `).run().catch(() => {});
+    }
+    rewardAuditTableInitialized = true;
+  }
 }
 
 // 1. Get Audit Logs with search, filters, and pagination (Admin Protected)
@@ -2921,8 +3243,8 @@ app.get('/api/audit-logs', async (c) => {
     const limit = Math.min(parseInt(url.searchParams.get('limit') || '50', 10), 200);
     const offset = parseInt(url.searchParams.get('offset') || '0', 10);
 
-    const whereBase = scope === 'all' ? '1=1' : REWARD_LOG_SCOPE;
-    let sql = `SELECT * FROM irAuditLog WHERE ${whereBase}`;
+    const targetTable = scope === 'all' ? 'irAuditLog' : 'irRewardAuditLog';
+    let sql = `SELECT * FROM ${targetTable} WHERE 1=1`;
     const params: any[] = [];
 
     if (query) {
@@ -2945,7 +3267,7 @@ app.get('/api/audit-logs', async (c) => {
     const { results } = await c.env.DB.prepare(sql).bind(...params).all();
 
     // Count total for pagination
-    let countSql = `SELECT COUNT(*) as total FROM irAuditLog WHERE ${whereBase}`;
+    let countSql = `SELECT COUNT(*) as total FROM ${targetTable} WHERE 1=1`;
     const countParams: any[] = [];
     if (query) {
       countSql += ' AND (targetId LIKE ? OR userName LIKE ? OR details LIKE ? OR action LIKE ?)';
@@ -2973,7 +3295,7 @@ app.get('/api/audit-logs', async (c) => {
   }
 });
 
-// 2. Create Audit Log Entry
+// 2. Create Audit Log Entry (Writes to isolated irRewardAuditLog)
 app.post('/api/audit-logs', async (c) => {
   try {
     await ensureAuditLogTable(c.env.DB);
@@ -2997,7 +3319,7 @@ app.post('/api/audit-logs', async (c) => {
     const detailStr = typeof details === 'object' ? JSON.stringify(details) : String(details);
 
     await c.env.DB.prepare(`
-      INSERT INTO irAuditLog (
+      INSERT INTO irRewardAuditLog (
         id, systemName, userId, userName, userRole, action, targetType, targetId, details, ipAddress,
         tableName, recordId, performedBy, newData, timestamp
       )
@@ -3024,7 +3346,7 @@ app.post('/api/audit-logs', async (c) => {
   }
 });
 
-// 3. Check 24-Month Retention Status (Scoped to iram-reward-system only)
+// 3. Check 24-Month Retention Status (irRewardAuditLog)
 app.get('/api/audit-logs/check-retention', async (c) => {
   try {
     const optCtx = await getOptionalRewardAuthContext(c);
@@ -3036,12 +3358,12 @@ app.get('/api/audit-logs/check-retention', async (c) => {
 
     const countRow: any = await c.env.DB.prepare(`
       SELECT COUNT(*) as expiredCount, MIN(timestamp) as oldestTimestamp
-      FROM irAuditLog 
-      WHERE timestamp < ? AND ${REWARD_LOG_SCOPE}
+      FROM irRewardAuditLog 
+      WHERE timestamp < ?
     `).bind(twoYearsAgo).first();
 
     const totalRow: any = await c.env.DB.prepare(`
-      SELECT COUNT(*) as totalCount FROM irAuditLog WHERE ${REWARD_LOG_SCOPE}
+      SELECT COUNT(*) as totalCount FROM irRewardAuditLog
     `).first();
 
     return c.json({
@@ -3050,6 +3372,7 @@ app.get('/api/audit-logs/check-retention', async (c) => {
       totalCount: totalRow?.totalCount || 0,
       cutoffDate: twoYearsAgo.split('T')[0],
       retentionDays: 730,
+      table: 'irRewardAuditLog',
       scope: 'iram-reward-system'
     });
   } catch (e: any) {
@@ -3057,7 +3380,7 @@ app.get('/api/audit-logs/check-retention', async (c) => {
   }
 });
 
-// 4. Download / Backup Logs Older Than 24 Months (Scoped to iram-reward-system, CSV with UTF-8 BOM)
+// 4. Download / Backup Logs Older Than 24 Months (irRewardAuditLog, CSV with UTF-8 BOM)
 app.get('/api/audit-logs/backup-24m', async (c) => {
   try {
     const optCtx = await getOptionalRewardAuthContext(c);
@@ -3068,14 +3391,13 @@ app.get('/api/audit-logs/backup-24m', async (c) => {
     const twoYearsAgo = new Date(Date.now() - 730 * 24 * 60 * 60 * 1000).toISOString();
 
     const { results } = await c.env.DB.prepare(`
-      SELECT * FROM irAuditLog 
-      WHERE timestamp < ? AND ${REWARD_LOG_SCOPE}
+      SELECT * FROM irRewardAuditLog 
+      WHERE timestamp < ?
       ORDER BY timestamp ASC
     `).bind(twoYearsAgo).all();
 
     const rows = results || [];
 
-    // Build CSV with UTF-8 BOM
     const headers = ['ลำดับ', 'รหัส Log', 'วัน-เวลา', 'รหัสผู้ใช้', 'ชื่อผู้ดำเนินการ', 'บทบาท', 'กิจกรรม (Action)', 'ประเภทข้อมูล', 'เลขที่อ้างอิง/เป้าหมาย', 'รายละเอียด', 'IP Address'];
     const csvLines = [headers.join(',')];
 
@@ -3110,7 +3432,7 @@ app.get('/api/audit-logs/backup-24m', async (c) => {
   }
 });
 
-// 5. Purge Logs Older Than 24 Months (Scoped to iram-reward-system + Batch Delete LIMIT 500)
+// 5. Purge Logs Older Than 24 Months (irRewardAuditLog + Batch Delete LIMIT 500)
 app.post('/api/audit-logs/purge-24m', async (c) => {
   try {
     const optCtx = await getOptionalRewardAuthContext(c);
@@ -3129,13 +3451,12 @@ app.post('/api/audit-logs/purge-24m', async (c) => {
     const BATCH_LIMIT = 500;
     let purgedCount = 0;
 
-    // Batch Delete (LIMIT 500 per iteration) to prevent long D1/SQLite write locks on shared table
     while (true) {
       const delRes: any = await c.env.DB.prepare(`
-        DELETE FROM irAuditLog
+        DELETE FROM irRewardAuditLog
         WHERE id IN (
-          SELECT id FROM irAuditLog
-          WHERE timestamp < ? AND ${REWARD_LOG_SCOPE}
+          SELECT id FROM irRewardAuditLog
+          WHERE timestamp < ?
           ORDER BY timestamp ASC
           LIMIT ${BATCH_LIMIT}
         )
@@ -3146,16 +3467,15 @@ app.post('/api/audit-logs/purge-24m', async (c) => {
       if (changes < BATCH_LIMIT) break;
     }
 
-    // Record an audit entry of the purge operation itself!
     const logId = `audit-purge-${Date.now()}`;
     const ipAddress = c.req.header('cf-connecting-ip') || c.req.header('x-real-ip') || '127.0.0.1';
-    const purgeDetails = `ล้างข้อมูล Log ระบบเงินรางวัลที่เก่าเกิน 24 เดือน (ก่อนวันที่ ${twoYearsAgo.split('T')[0]}) จำนวน ${purgedCount} รายการ สำเร็จ (Batch LIMIT 500)`;
+    const purgeDetails = `ล้างข้อมูล Log ระบบเงินรางวัล (irRewardAuditLog) ที่เก่าเกิน 24 เดือน (ก่อนวันที่ ${twoYearsAgo.split('T')[0]}) จำนวน ${purgedCount} รายการ สำเร็จ (Batch LIMIT 500)`;
     await c.env.DB.prepare(`
-      INSERT INTO irAuditLog (
+      INSERT INTO irRewardAuditLog (
         id, systemName, userId, userName, userRole, action, targetType, targetId, details, ipAddress,
         tableName, recordId, performedBy, newData, timestamp
       )
-      VALUES (?, 'iram-reward-system', ?, ?, ?, 'PURGE_EXPIRED_LOGS', 'SYSTEM', 'irAuditLog', ?, ?, 'SYSTEM', 'irAuditLog', ?, ?, datetime('now'))
+      VALUES (?, 'iram-reward-system', ?, ?, ?, 'PURGE_EXPIRED_LOGS', 'SYSTEM', 'irRewardAuditLog', ?, ?, 'SYSTEM', 'irRewardAuditLog', ?, ?, datetime('now'))
     `).bind(
       logId,
       confirmedBy || 'admin',
@@ -3171,6 +3491,7 @@ app.post('/api/audit-logs/purge-24m', async (c) => {
       status: 'purged',
       purgedCount,
       batchLimit: BATCH_LIMIT,
+      table: 'irRewardAuditLog',
       scope: 'iram-reward-system',
       cutoffDate: twoYearsAgo.split('T')[0]
     });
@@ -3179,7 +3500,7 @@ app.post('/api/audit-logs/purge-24m', async (c) => {
   }
 });
 
-// 6. Manual Full Export of All Audit Logs (Scoped to iram-reward-system)
+// 6. Manual Full Export of All Audit Logs (irRewardAuditLog)
 app.get('/api/audit-logs/export-all', async (c) => {
   try {
     const optCtx = await getOptionalRewardAuthContext(c);
@@ -3188,7 +3509,7 @@ app.get('/api/audit-logs/export-all', async (c) => {
     }
     await ensureAuditLogTable(c.env.DB);
     const { results } = await c.env.DB.prepare(`
-      SELECT * FROM irAuditLog WHERE ${REWARD_LOG_SCOPE} ORDER BY timestamp DESC
+      SELECT * FROM irRewardAuditLog ORDER BY timestamp DESC
     `).all();
     const rows = results || [];
 
@@ -3262,9 +3583,11 @@ async function ensureNuDisbursementTable(db: any) {
       updatedAt TEXT
     )
   `).run();
+  await db.prepare('ALTER TABLE irNuDisbursement ADD COLUMN researcherUserId TEXT').run().catch(() => {});
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_nu_disb_fy ON irNuDisbursement (fiscalYear)').run().catch(() => {});
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_nu_disb_tracking ON irNuDisbursement (matchedFacultyTrackingNo)').run().catch(() => {});
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_nu_disb_subdate ON irNuDisbursement (submissionDate DESC)').run().catch(() => {});
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_nu_disb_user_id ON irNuDisbursement (researcherUserId)').run().catch(() => {});
 }
 
 // 1. Get all NU Disbursement Records (Authenticated @nu.ac.th users only)
