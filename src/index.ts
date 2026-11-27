@@ -1,5 +1,16 @@
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
+import {
+  resolveRewardAuthContext,
+  canActorViewApplicationRow,
+  sanitizeApplicationRowForPDPA,
+  sanitizeUserRowForPDPA,
+  isApplicationOwnedByActor,
+  isSameDepartmentServer,
+  validateAndNormalizeApplicationCreate,
+  validateAndNormalizeApplicationUpdate,
+  type RewardAuthContext,
+} from './rewardSecurityAndStateMachine'
 
 type Bindings = {
   DB: D1Database
@@ -9,6 +20,19 @@ type Bindings = {
 const app = new Hono<{ Bindings: Bindings }>()
 
 app.use('*', cors())
+
+async function getRewardAuth(c: any) {
+  return resolveRewardAuthContext(c.env.DB, {
+    authorization: c.req.header('Authorization'),
+    impersonatedEmail: c.req.header('X-Impersonated-Email'),
+    activeRole: c.req.header('X-Active-Role'),
+  });
+}
+
+async function getOptionalRewardAuthContext(c: any): Promise<RewardAuthContext | null> {
+  const res = await getRewardAuth(c);
+  return res.authenticated ? res.context : null;
+}
 
 app.get('/', (c) => {
   return c.text('iRAM Backend API is running on Cloudflare Workers!')
@@ -771,9 +795,14 @@ app.get('/api/funding-status', async (c) => {
 
 // === REWARD APPLICATIONS ENDPOINTS (Med NU Research Reward System) ===
 
-// 1. Duplicate & Previous Claim Check Endpoint
+// 1. Duplicate & Previous Claim Check Endpoint (Authenticated @nu.ac.th users only)
 app.get('/api/rewards/check-duplicate', async (c) => {
   try {
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
+
     const doi = (c.req.query('doi') || '').trim();
     const title = (c.req.query('title') || '').trim();
 
@@ -904,7 +933,7 @@ app.get('/api/rewards/public-summary', async (c) => {
         pendingAmount += tot;
       }
 
-      const q = a.quartile;
+      const q = String((a as any).quartile || '');
       if (q && quartileCounts[q] !== undefined) {
         quartileCounts[q]++;
       } else if (q === 'Q1') {
@@ -931,33 +960,53 @@ app.get('/api/rewards/public-summary', async (c) => {
   }
 });
 
-// 2. Get All Reward Applications
+// 2. Get All Reward Applications (RBAC Row-Scoped & PDPA Filtered)
 app.get('/api/rewards', async (c) => {
   try {
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
+    const ctx = authRes.context;
+
     const fiscalYear = c.req.query('fiscalYear');
     let query = `SELECT * FROM irRewardApplication`;
     const params: any[] = [];
+    const conditions: string[] = [];
 
     if (fiscalYear) {
-      query += ` WHERE fiscalYear = ?`;
+      conditions.push(`fiscalYear = ?`);
       params.push(Number(fiscalYear));
+    }
+
+    // Strict SQL-level isolation for researcher role
+    if (ctx.effectiveRole === 'researcher') {
+      conditions.push(`(LOWER(TRIM(email)) = ? OR (TRIM(COALESCE(email, '')) = '' AND LOWER(TRIM(applicantName)) = ?))`);
+      params.push(ctx.effectiveUser.email, ctx.effectiveUser.name.trim().toLowerCase());
+    }
+
+    if (conditions.length > 0) {
+      query += ` WHERE ${conditions.join(' AND ')}`;
     }
     query += ` ORDER BY createdAt DESC`;
 
     const stmt = c.env.DB.prepare(query);
     const { results } = params.length > 0 ? await stmt.bind(...params).all() : await stmt.all();
 
-    // Parse JSON fields
-    const parsed = (results || []).map((row: any) => ({
-      ...row,
-      database: row.database || row.databaseName || 'Scopus',
-      databaseName: row.databaseName || row.database || 'Scopus',
-      pdpaConsentAccepted: Boolean(row.pdpaConsentAccepted),
-      isTier1Top10: Boolean(row.isTier1Top10),
-      isOnlineReviewComplete: Boolean(row.isOnlineReviewComplete),
-      timeline: row.timelineJson ? JSON.parse(row.timelineJson) : [],
-      attachments: row.attachmentsJson ? JSON.parse(row.attachmentsJson) : []
-    }));
+    // Parse JSON fields, apply RBAC row filter & PDPA PII masking
+    const parsed = (results || [])
+      .map((row: any) => ({
+        ...row,
+        database: row.database || row.databaseName || 'Scopus',
+        databaseName: row.databaseName || row.database || 'Scopus',
+        pdpaConsentAccepted: Boolean(row.pdpaConsentAccepted),
+        isTier1Top10: Boolean(row.isTier1Top10),
+        isOnlineReviewComplete: Boolean(row.isOnlineReviewComplete),
+        timeline: row.timelineJson ? JSON.parse(row.timelineJson) : [],
+        attachments: row.attachmentsJson ? JSON.parse(row.attachmentsJson) : []
+      }))
+      .filter((row: any) => canActorViewApplicationRow(ctx, row))
+      .map((row: any) => sanitizeApplicationRowForPDPA(ctx, row));
 
     // Tier 3 Cache: Real-time with no-cache, must-revalidate
     c.header('Cache-Control', 'no-cache, no-store, must-revalidate');
@@ -967,10 +1016,21 @@ app.get('/api/rewards', async (c) => {
   }
 });
 
-// 3. Create or Upsert Reward Application
+// 3. Create or Upsert Reward Application (RBAC + Server-Side State Machine)
 app.post('/api/rewards', async (c) => {
   try {
-    const body = await c.req.json();
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
+    const ctx = authRes.context;
+
+    const rawBody = await c.req.json();
+    const validation = validateAndNormalizeApplicationCreate(ctx, rawBody);
+    if (!validation.ok) {
+      return c.json({ error: validation.error }, validation.status);
+    }
+    const body = validation.normalized;
     let {
       id = `app-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
       trackingNo,
@@ -1151,11 +1211,30 @@ app.post('/api/rewards', async (c) => {
   }
 });
 
-// 4. Update Application Status & Workflow Documents
+// 4. Update Application Status & Workflow Documents (RBAC + Server-Side State Machine)
 app.put('/api/rewards/:id', async (c) => {
   try {
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
+    const ctx = authRes.context;
+
     const id = c.req.param('id');
-    const body = await c.req.json();
+    const existingRow: any = await c.env.DB.prepare(
+      `SELECT * FROM irRewardApplication WHERE id = ? LIMIT 1`
+    ).bind(id).first();
+
+    if (!existingRow) {
+      return c.json({ error: `ไม่พบรายการคำขอรหัส ${id} ในฐานข้อมูล D1` }, 404);
+    }
+
+    const rawBody = await c.req.json();
+    const validation = validateAndNormalizeApplicationUpdate(ctx, existingRow, rawBody);
+    if (!validation.ok) {
+      return c.json({ error: validation.error }, validation.status);
+    }
+    const body = validation.normalized;
 
     const {
       trackingNo,
@@ -1293,10 +1372,38 @@ app.put('/api/rewards/:id', async (c) => {
   }
 });
 
-// 5. Delete Application
+// 5. Delete Application (RBAC Protected)
 app.delete('/api/rewards/:id', async (c) => {
   try {
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
+    const ctx = authRes.context;
+
     const id = c.req.param('id');
+    const existingRow: any = await c.env.DB.prepare(
+      `SELECT id, email, applicantName, department, status, paymentStatus FROM irRewardApplication WHERE id = ? LIMIT 1`
+    ).bind(id).first();
+
+    if (!existingRow) {
+      return c.json({ error: 'ไม่พบรายการคำขอที่ต้องการลบ' }, 404);
+    }
+
+    if (ctx.effectiveRole !== 'admin') {
+      const isDraftOrTrash = existingRow.status === 'draft' || existingRow.status === 'trash';
+      if (!isDraftOrTrash || existingRow.paymentStatus === 'transferred') {
+        return c.json({ error: 'เฉพาะผู้ดูแลระบบเท่านั้นที่มีสิทธิ์ลบคำขอที่ส่งเข้าระบบแล้วแบบถาวร' }, 403);
+      }
+      const isOwner = isApplicationOwnedByActor(ctx.effectiveUser, existingRow);
+      const isAllowedStaff =
+        ctx.effectiveRole === 'coordinator' ||
+        (ctx.effectiveRole === 'dept_secretary' && isSameDepartmentServer(ctx.effectiveUser.department, existingRow.department));
+      if (!isOwner && !isAllowedStaff) {
+        return c.json({ error: 'สิทธิ์ไม่เพียงพอในการลบรายการนี้' }, 403);
+      }
+    }
+
     await c.env.DB.prepare(`DELETE FROM irRewardApplication WHERE id = ?`).bind(id).run();
     return c.json({ status: 'deleted', id });
   } catch (e: any) {
@@ -1415,16 +1522,20 @@ app.get('/api/users', async (c) => {
       };
     });
 
+    const optCtx = await getOptionalRewardAuthContext(c);
+    const sanitizedUsers = users.map((u: any) => sanitizeUserRowForPDPA(optCtx, u));
+
     c.header('Cache-Control', 'no-cache, no-store, must-revalidate');
-    return c.json(users);
+    return c.json(sanitizedUsers);
   } catch (e: any) {
     return c.json({ error: e.message }, 500);
   }
 });
 
-// 2. Get User Profile by Email (e.g. for Google SSO login)
+// 2. Get User Profile by Email (e.g. for Google SSO login - PDPA Protected)
 app.get('/api/users/profile/:email', async (c) => {
   try {
+    const optCtx = await getOptionalRewardAuthContext(c);
     const email = c.req.param('email').trim().toLowerCase();
     const row: any = await c.env.DB.prepare(`
       SELECT 
@@ -1466,7 +1577,7 @@ app.get('/api/users/profile/:email', async (c) => {
     const primaryRole = normalizeRole(row.role);
     const roles = parseRoles(row.rolesJson, primaryRole);
 
-    return c.json({
+    const profileObj = {
       id: row.id,
       name: row.name,
       titleTh: row.titleTh || undefined,
@@ -1492,15 +1603,18 @@ app.get('/api/users/profile/:email', async (c) => {
       isNuAccount: row.email?.toLowerCase().endsWith('@nu.ac.th') ?? true,
       status: (row.status === 'suspended' ? 'suspended' : 'active'),
       lastLoginAt: row.lastLoginAt || undefined,
-    });
+    };
+
+    return c.json(sanitizeUserRowForPDPA(optCtx, profileObj));
   } catch (e: any) {
     return c.json({ error: e.message }, 500);
   }
 });
 
-// 3. Upsert / Create User
+// 3. Upsert / Create User (with Role Self-Escalation Guard)
 app.post('/api/users', async (c) => {
   try {
+    const optCtx = await getOptionalRewardAuthContext(c);
     const body = await c.req.json();
     const {
       id = `user-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
@@ -1533,12 +1647,34 @@ app.post('/api/users', async (c) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const cleanRole = normalizeRole(role);
-    const rolesJson = JSON.stringify(Array.from(new Set<RewardRole>([cleanRole, ...((Array.isArray(roles) ? roles : [cleanRole]) as string[]).map((x) => normalizeRole(x))])));
-
-    // Check existing
+    // Check existing first so we preserve existing roles unless caller is authorized to assign roles
     const existing: any = await c.env.DB.prepare('SELECT * FROM irUser WHERE LOWER(email) = ?').bind(cleanEmail).first();
     const userId = existing ? existing.id : id;
+
+    const callerIsAdmin = Boolean(optCtx && optCtx.realActor.roles.includes('admin'));
+    const callerIsSameDeptSec = Boolean(
+      optCtx &&
+      optCtx.effectiveRole === 'dept_secretary' &&
+      isSameDepartmentServer(optCtx.effectiveUser.department, department || existing?.department)
+    );
+
+    let cleanRole: RewardRole = existing ? normalizeRole(existing.role) : 'researcher';
+    let rolesJson: string = existing?.rolesJson || JSON.stringify(['researcher']);
+
+    const requestedRole = normalizeRole(role);
+    const requestedRolesList = Array.from(
+      new Set<RewardRole>([requestedRole, ...((Array.isArray(roles) ? roles : [requestedRole]) as string[]).map((x) => normalizeRole(x))])
+    );
+
+    if (callerIsAdmin) {
+      cleanRole = requestedRole;
+      rolesJson = JSON.stringify(requestedRolesList);
+    } else if (callerIsSameDeptSec) {
+      // Dept secretary can only assign researcher or dept_secretary within their own department
+      const safeSecRoles: RewardRole[] = requestedRolesList.filter((r) => r === 'researcher' || r === 'dept_secretary');
+      cleanRole = safeSecRoles.includes(requestedRole) ? requestedRole : 'researcher';
+      rolesJson = JSON.stringify(safeSecRoles.length > 0 ? safeSecRoles : ['researcher']);
+    }
 
     let computedShortName = shortNameEn;
     if (!computedShortName && lastNameEn && firstNameEn) {
@@ -1637,9 +1773,10 @@ app.post('/api/users', async (c) => {
   }
 });
 
-// 4. Update User Profile by ID (with Progression & Audit History Logging)
+// 4. Update User Profile by ID (with Progression, Role Guard & Audit History Logging)
 app.put('/api/users/profile/:id', async (c) => {
   try {
+    const optCtx = await getOptionalRewardAuthContext(c);
     const id = c.req.param('id');
     const body = await c.req.json();
     const {
@@ -1746,14 +1883,35 @@ app.put('/api/users/profile/:id', async (c) => {
     if (bankName !== undefined) { updates.push('bankName = ?'); params.push(bankName); }
     if (bankAccountNo !== undefined) { updates.push('bankAccountNo = ?'); params.push(bankAccountNo); }
     if (idCardNo !== undefined) { updates.push('idCardNo = ?'); params.push(idCardNo); }
-    if (role !== undefined) { updates.push('role = ?'); params.push(normalizeRole(role)); }
-    if (roles !== undefined) { updates.push('rolesJson = ?'); params.push(JSON.stringify(Array.from(new Set((Array.isArray(roles) ? roles : [roles]).map((x: string) => normalizeRole(x)))))); }
+    const callerIsAdmin = Boolean(optCtx && optCtx.realActor.roles.includes('admin'));
+    const callerIsSameDeptSec = Boolean(
+      optCtx &&
+      optCtx.effectiveRole === 'dept_secretary' &&
+      isSameDepartmentServer(optCtx.effectiveUser.department, department ?? existing.department)
+    );
+
+    if (role !== undefined && (callerIsAdmin || callerIsSameDeptSec)) {
+      const targetNormRole = normalizeRole(role);
+      if (callerIsAdmin || targetNormRole === 'researcher' || targetNormRole === 'dept_secretary') {
+        updates.push('role = ?');
+        params.push(targetNormRole);
+      }
+    }
+    if (roles !== undefined && (callerIsAdmin || callerIsSameDeptSec)) {
+      let normList = Array.from(new Set((Array.isArray(roles) ? roles : [roles]).map((x: string) => normalizeRole(x))));
+      if (!callerIsAdmin) {
+        normList = normList.filter((r) => r === 'researcher' || r === 'dept_secretary');
+        if (normList.length === 0) normList = ['researcher'];
+      }
+      updates.push('rolesJson = ?');
+      params.push(JSON.stringify(normList));
+    }
     if (lastLoginAt !== undefined) { updates.push('lastLoginAt = ?'); params.push(lastLoginAt); }
 
     params.push(existing.id);
     await c.env.DB.prepare(`UPDATE irUser SET ${updates.join(', ')} WHERE id = ?`).bind(...params).run();
 
-    if (status !== undefined) {
+    if (status !== undefined && (callerIsAdmin || callerIsSameDeptSec)) {
       const profile: any = await c.env.DB.prepare(
         'SELECT id FROM irResearcherProfile WHERE userId = ?'
       ).bind(existing.id).first();
@@ -1778,6 +1936,52 @@ app.put('/api/users/profile/:id', async (c) => {
     }
 
     return c.json({ status: 'updated', id: existing.id, shortNameEn: computedShortName });
+  } catch (e: any) {
+    return c.json({ error: e.message }, 500);
+  }
+});
+
+// 4.1 Soft-Delete User Profile by ID (Admin / Same-Department Secretary ONLY)
+app.delete('/api/users/profile/:id', async (c) => {
+  try {
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
+    const ctx = authRes.context;
+    const isAdmin = ctx.realActor.roles.includes('admin');
+    const isSec = ctx.effectiveRole === 'dept_secretary';
+
+    if (!isAdmin && !isSec) {
+      return c.json({ error: 'เฉพาะผู้ดูแลระบบหรือเลขาภาควิชาเท่านั้นที่มีสิทธิ์ลบบัญชีผู้ใช้งาน' }, 403);
+    }
+
+    const id = c.req.param('id');
+    const target: any = await c.env.DB.prepare(
+      `SELECT u.id, u.email, u.role, COALESCE(u.department, p.department) as department
+       FROM irUser u LEFT JOIN irResearcherProfile p ON u.id = p.userId
+       WHERE u.id = ? OR LOWER(u.email) = LOWER(?) LIMIT 1`
+    ).bind(id, id).first();
+
+    if (!target) {
+      return c.json({ error: 'ไม่พบบัญชีผู้ใช้ที่ต้องการลบ' }, 404);
+    }
+
+    if (String(target.email || '').trim().toLowerCase() === ctx.realActor.email) {
+      return c.json({ error: 'ไม่สามารถลบบัญชีของตนเองได้' }, 400);
+    }
+
+    if (!isAdmin) {
+      if (normalizeRole(target.role) === 'admin') {
+        return c.json({ error: 'เลขาภาควิชาไม่สามารถลบบัญชีผู้ดูแลระบบได้' }, 403);
+      }
+      if (!isSameDepartmentServer(ctx.effectiveUser.department, target.department)) {
+        return c.json({ error: 'เลขาภาควิชาสามารถลบได้เฉพาะบุคลากรในภาควิชาเดียวกันเท่านั้น' }, 403);
+      }
+    }
+
+    await c.env.DB.prepare(`UPDATE irUser SET isDeleted = 1 WHERE id = ?`).bind(target.id).run();
+    return c.json({ status: 'deleted', id: target.id });
   } catch (e: any) {
     return c.json({ error: e.message }, 500);
   }
@@ -2699,15 +2903,21 @@ async function ensureAuditLogTable(db: any) {
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_audit_log_system_ts ON irAuditLog (systemName, timestamp DESC)').run().catch(() => {});
 }
 
-// 1. Get Audit Logs with search, filters, and pagination
+// 1. Get Audit Logs with search, filters, and pagination (Admin Protected)
 app.get('/api/audit-logs', async (c) => {
   try {
-    await ensureAuditLogTable(c.env.DB);
     const url = new URL(c.req.url);
+    const scope = url.searchParams.get('scope')?.trim() || 'reward';
+    const optCtx = await getOptionalRewardAuthContext(c);
+    const isLegacyServicesAdmin = scope === 'all' && c.req.header('X-User-Role') === 'ADMIN';
+    if (!isLegacyServicesAdmin && (!optCtx || !optCtx.realActor.roles.includes('admin'))) {
+      return c.json({ error: 'เฉพาะผู้ดูแลระบบ (Admin) เท่านั้นที่เข้าถึงประวัติการใช้งานได้' }, 403);
+    }
+
+    await ensureAuditLogTable(c.env.DB);
     const query = url.searchParams.get('q')?.trim() || '';
     const action = url.searchParams.get('action')?.trim() || '';
     const targetType = url.searchParams.get('targetType')?.trim() || '';
-    const scope = url.searchParams.get('scope')?.trim() || 'reward';
     const limit = Math.min(parseInt(url.searchParams.get('limit') || '50', 10), 200);
     const offset = parseInt(url.searchParams.get('offset') || '0', 10);
 
@@ -2817,6 +3027,10 @@ app.post('/api/audit-logs', async (c) => {
 // 3. Check 24-Month Retention Status (Scoped to iram-reward-system only)
 app.get('/api/audit-logs/check-retention', async (c) => {
   try {
+    const optCtx = await getOptionalRewardAuthContext(c);
+    if (!optCtx || !optCtx.realActor.roles.includes('admin')) {
+      return c.json({ error: 'เฉพาะผู้ดูแลระบบ (Admin) เท่านั้น' }, 403);
+    }
     await ensureAuditLogTable(c.env.DB);
     const twoYearsAgo = new Date(Date.now() - 730 * 24 * 60 * 60 * 1000).toISOString();
 
@@ -2846,6 +3060,10 @@ app.get('/api/audit-logs/check-retention', async (c) => {
 // 4. Download / Backup Logs Older Than 24 Months (Scoped to iram-reward-system, CSV with UTF-8 BOM)
 app.get('/api/audit-logs/backup-24m', async (c) => {
   try {
+    const optCtx = await getOptionalRewardAuthContext(c);
+    if (!optCtx || !optCtx.realActor.roles.includes('admin')) {
+      return c.json({ error: 'เฉพาะผู้ดูแลระบบ (Admin) เท่านั้น' }, 403);
+    }
     await ensureAuditLogTable(c.env.DB);
     const twoYearsAgo = new Date(Date.now() - 730 * 24 * 60 * 60 * 1000).toISOString();
 
@@ -2895,6 +3113,10 @@ app.get('/api/audit-logs/backup-24m', async (c) => {
 // 5. Purge Logs Older Than 24 Months (Scoped to iram-reward-system + Batch Delete LIMIT 500)
 app.post('/api/audit-logs/purge-24m', async (c) => {
   try {
+    const optCtx = await getOptionalRewardAuthContext(c);
+    if (!optCtx || !optCtx.realActor.roles.includes('admin')) {
+      return c.json({ error: 'เฉพาะผู้ดูแลระบบ (Admin) เท่านั้นที่มีสิทธิ์ล้างข้อมูล Log เก่า' }, 403);
+    }
     await ensureAuditLogTable(c.env.DB);
     const body = await c.req.json();
     const { confirmed, confirmedBy, confirmedRole } = body;
@@ -2960,6 +3182,10 @@ app.post('/api/audit-logs/purge-24m', async (c) => {
 // 6. Manual Full Export of All Audit Logs (Scoped to iram-reward-system)
 app.get('/api/audit-logs/export-all', async (c) => {
   try {
+    const optCtx = await getOptionalRewardAuthContext(c);
+    if (!optCtx || !optCtx.realActor.roles.includes('admin')) {
+      return c.json({ error: 'เฉพาะผู้ดูแลระบบ (Admin) เท่านั้น' }, 403);
+    }
     await ensureAuditLogTable(c.env.DB);
     const { results } = await c.env.DB.prepare(`
       SELECT * FROM irAuditLog WHERE ${REWARD_LOG_SCOPE} ORDER BY timestamp DESC
@@ -3041,9 +3267,13 @@ async function ensureNuDisbursementTable(db: any) {
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_nu_disb_subdate ON irNuDisbursement (submissionDate DESC)').run().catch(() => {});
 }
 
-// 1. Get all NU Disbursement Records
+// 1. Get all NU Disbursement Records (Authenticated @nu.ac.th users only)
 app.get('/api/nu-disbursements', async (c) => {
   try {
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
     await ensureNuDisbursementTable(c.env.DB);
     const { results } = await c.env.DB.prepare(
       'SELECT * FROM irNuDisbursement ORDER BY submissionDate DESC, createdAt DESC'
@@ -3067,10 +3297,23 @@ app.get('/api/nu-disbursements', async (c) => {
   }
 });
 
-// 2. Upsert single or bulk NU Disbursement Records
+// 2. Upsert single or bulk NU Disbursement Records (Staff / Admin ONLY after initial seed)
 app.post('/api/nu-disbursements', async (c) => {
   try {
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
     await ensureNuDisbursementTable(c.env.DB);
+
+    const role = authRes.context.effectiveRole;
+    const isStaffAllowed = role === 'admin' || role === 'coordinator' || role === 'finance';
+    if (!isStaffAllowed) {
+      const existingCount: any = await c.env.DB.prepare('SELECT COUNT(*) as cnt FROM irNuDisbursement').first();
+      if ((existingCount?.cnt || 0) > 0) {
+        return c.json({ error: 'เฉพาะเจ้าหน้าที่งานวิจัย งานการเงิน หรือผู้ดูแลระบบเท่านั้นที่มีสิทธิ์นำเข้าข้อมูลเบิกจ่าย มน.' }, 403);
+      }
+    }
     const body = await c.req.json();
     const records: any[] = Array.isArray(body)
       ? body
@@ -3138,9 +3381,17 @@ app.post('/api/nu-disbursements', async (c) => {
   }
 });
 
-// 3. Update single NU Disbursement Record by ID
+// 3. Update single NU Disbursement Record by ID (Staff / Admin ONLY)
 app.put('/api/nu-disbursements/:id', async (c) => {
   try {
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
+    const role = authRes.context.effectiveRole;
+    if (role !== 'admin' && role !== 'coordinator' && role !== 'finance') {
+      return c.json({ error: 'เฉพาะเจ้าหน้าที่งานวิจัย งานการเงิน หรือผู้ดูแลระบบเท่านั้นที่มีสิทธิ์แก้ไขข้อมูลเบิกจ่าย มน.' }, 403);
+    }
     await ensureNuDisbursementTable(c.env.DB);
     const id = c.req.param('id');
     const r = await c.req.json();
