@@ -1281,9 +1281,13 @@ app.put('/api/rewards/:id', async (c) => {
 
     params.push(id);
     const sql = `UPDATE irRewardApplication SET ${updates.join(', ')} WHERE id = ?`;
-    await c.env.DB.prepare(sql).bind(...params).run();
+    const result = await c.env.DB.prepare(sql).bind(...params).run();
 
-    return c.json({ status: 'updated', id });
+    if (!result.meta || result.meta.changes === 0) {
+      return c.json({ error: `ไม่พบรายการคำขอรหัส ${id} ในฐานข้อมูล D1` }, 404);
+    }
+
+    return c.json({ status: 'updated', id, changes: result.meta.changes });
   } catch (e: any) {
     return c.json({ error: e.message }, 500);
   }
