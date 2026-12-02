@@ -800,6 +800,10 @@ let rewardSchemaInitialized = false;
 async function ensureRewardSchemaAndIndexes(db: D1Database) {
   if (rewardSchemaInitialized) return;
   await db.prepare('ALTER TABLE irRewardApplication ADD COLUMN applicantUserId TEXT').run().catch(() => {});
+  await db.prepare('ALTER TABLE irRewardApplication ADD COLUMN within24Months INTEGER').run().catch(() => {});
+  await db.prepare('ALTER TABLE irRewardApplication ADD COLUMN notForGraduation INTEGER').run().catch(() => {});
+  await db.prepare('ALTER TABLE irRewardApplication ADD COLUMN medNuAffiliationDeclared INTEGER').run().catch(() => {});
+  await db.prepare('ALTER TABLE irRewardApplication ADD COLUMN notPreviouslyClaimed INTEGER').run().catch(() => {});
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_reward_app_fy_status ON irRewardApplication (fiscalYear, status)').run().catch(() => {});
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_reward_app_email ON irRewardApplication (email)').run().catch(() => {});
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_reward_app_user_id ON irRewardApplication (applicantUserId)').run().catch(() => {});
@@ -831,6 +835,16 @@ async function ensureRewardSchemaAndIndexes(db: D1Database) {
       LIMIT 1
     )
     WHERE applicantUserId IS NULL AND email IS NOT NULL AND TRIM(email) != ''
+  `).run().catch(() => {});
+
+  // Backfill qualification flags = 1 ONLY for already-submitted historical records (preserve NULL/0 on drafts!)
+  await db.prepare(`
+    UPDATE irRewardApplication
+    SET within24Months = COALESCE(within24Months, 1),
+        notForGraduation = COALESCE(notForGraduation, 1),
+        medNuAffiliationDeclared = COALESCE(medNuAffiliationDeclared, 1),
+        notPreviouslyClaimed = COALESCE(notPreviouslyClaimed, 1)
+    WHERE status != 'draft' AND status != 'trash' AND within24Months IS NULL
   `).run().catch(() => {});
 
   rewardSchemaInitialized = true;
@@ -1057,16 +1071,23 @@ app.get('/api/rewards', async (c) => {
 
     // Parse JSON fields, apply RBAC row filter & PDPA PII masking
     const parsed = (results || [])
-      .map((row: any) => ({
-        ...row,
-        database: row.database || row.databaseName || 'Scopus',
-        databaseName: row.databaseName || row.database || 'Scopus',
-        pdpaConsentAccepted: Boolean(row.pdpaConsentAccepted),
-        isTier1Top10: Boolean(row.isTier1Top10),
-        isOnlineReviewComplete: Boolean(row.isOnlineReviewComplete),
-        timeline: row.timelineJson ? JSON.parse(row.timelineJson) : [],
-        attachments: row.attachmentsJson ? JSON.parse(row.attachmentsJson) : []
-      }))
+      .map((row: any) => {
+        const isDraftOrTrash = row.status === 'draft' || row.status === 'trash';
+        return {
+          ...row,
+          database: row.database || row.databaseName || 'Scopus',
+          databaseName: row.databaseName || row.database || 'Scopus',
+          pdpaConsentAccepted: Boolean(row.pdpaConsentAccepted),
+          within24Months: row.within24Months !== null && row.within24Months !== undefined ? Boolean(row.within24Months) : !isDraftOrTrash,
+          notForGraduation: row.notForGraduation !== null && row.notForGraduation !== undefined ? Boolean(row.notForGraduation) : !isDraftOrTrash,
+          medNuAffiliationDeclared: row.medNuAffiliationDeclared !== null && row.medNuAffiliationDeclared !== undefined ? Boolean(row.medNuAffiliationDeclared) : !isDraftOrTrash,
+          notPreviouslyClaimed: row.notPreviouslyClaimed !== null && row.notPreviouslyClaimed !== undefined ? Boolean(row.notPreviouslyClaimed) : !isDraftOrTrash,
+          isTier1Top10: Boolean(row.isTier1Top10),
+          isOnlineReviewComplete: Boolean(row.isOnlineReviewComplete),
+          timeline: row.timelineJson ? JSON.parse(row.timelineJson) : [],
+          attachments: row.attachmentsJson ? JSON.parse(row.attachmentsJson) : []
+        };
+      })
       .filter((row: any) => canActorViewApplicationRow(ctx, row))
       .map((row: any) => sanitizeApplicationRowForPDPA(ctx, row));
 
@@ -1108,8 +1129,12 @@ app.post('/api/rewards', async (c) => {
       bankName = 'ธนาคารกรุงศรีอยุธยา สาขามหาวิทยาลัยนเรศวร',
       bankAccountNo = '',
       idCardNo = '',
-      pdpaConsentAccepted = 1,
-      pdpaConsentDate = new Date().toISOString(),
+      pdpaConsentAccepted = 0,
+      pdpaConsentDate = '',
+      within24Months = 0,
+      notForGraduation = 0,
+      medNuAffiliationDeclared = 0,
+      notPreviouslyClaimed = 0,
       requestType = 'both',
       articleTitle,
       journalName = '',
@@ -1186,6 +1211,7 @@ app.post('/api/rewards', async (c) => {
         UPDATE irRewardApplication SET
           trackingNo = ?, fiscalYear = ?, applicantUserId = COALESCE(?, applicantUserId), applicantName = ?, academicPosition = ?, department = ?, phone = ?, email = ?,
           bankName = ?, bankAccountNo = ?, idCardNo = ?, pdpaConsentAccepted = ?, pdpaConsentDate = ?,
+          within24Months = ?, notForGraduation = ?, medNuAffiliationDeclared = ?, notPreviouslyClaimed = ?,
           requestType = ?, articleTitle = ?, journalName = ?, journalScope = ?, databaseName = ?, quartile = ?, isTier1Top10 = ?,
           authorRole = ?, articleType = ?, issn = ?, doi = ?, volumeIssue = ?, publishedDate = ?,
           claimedRewardAmount = ?, claimedPageChargeAmount = ?, approvedPageChargeAmount = ?, totalClaimedAmount = ?,
@@ -1193,7 +1219,8 @@ app.post('/api/rewards', async (c) => {
         WHERE id = ?
       `).bind(
         resolvedTrackingNo, Number(fiscalYear) || 2570, resolvedApplicantUserId, applicantName, academicPosition, department, phone, email,
-        bankName, bankAccountNo, idCardNo, pdpaConsentAccepted ? 1 : 0, pdpaConsentDate,
+        bankName, bankAccountNo, idCardNo, pdpaConsentAccepted ? 1 : 0, pdpaConsentDate || '',
+        within24Months ? 1 : 0, notForGraduation ? 1 : 0, medNuAffiliationDeclared ? 1 : 0, notPreviouslyClaimed ? 1 : 0,
         requestType, articleTitle, journalName, journalScope, resolvedDatabase, quartile, isTier1Top10 ? 1 : 0,
         authorRole, articleType, issn, doi, volumeIssue, publishedDate,
         Number(claimedRewardAmount) || 0, Number(claimedPageChargeAmount) || 0, Number(approvedPageChargeAmount) || 0, Number(totalClaimedAmount) || 0,
@@ -1208,6 +1235,7 @@ app.post('/api/rewards', async (c) => {
       INSERT INTO irRewardApplication (
         id, trackingNo, fiscalYear, applicantUserId, applicantName, academicPosition, department, phone, email,
         bankName, bankAccountNo, idCardNo, pdpaConsentAccepted, pdpaConsentDate,
+        within24Months, notForGraduation, medNuAffiliationDeclared, notPreviouslyClaimed,
         requestType, articleTitle, journalName, journalScope, databaseName, quartile, isTier1Top10,
         authorRole, articleType, issn, doi, volumeIssue, publishedDate,
         claimedRewardAmount, claimedPageChargeAmount, approvedPageChargeAmount, totalClaimedAmount,
@@ -1215,6 +1243,7 @@ app.post('/api/rewards', async (c) => {
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
@@ -1234,7 +1263,11 @@ app.post('/api/rewards', async (c) => {
       bankAccountNo ?? '',
       idCardNo ?? '',
       pdpaConsentAccepted ? 1 : 0,
-      pdpaConsentDate ?? new Date().toISOString(),
+      pdpaConsentDate || '',
+      within24Months ? 1 : 0,
+      notForGraduation ? 1 : 0,
+      medNuAffiliationDeclared ? 1 : 0,
+      notPreviouslyClaimed ? 1 : 0,
       requestType ?? 'both',
       articleTitle ?? '',
       journalName ?? '',
@@ -1321,6 +1354,10 @@ app.put('/api/rewards/:id', async (c) => {
       idCardNo,
       pdpaConsentAccepted,
       pdpaConsentDate,
+      within24Months,
+      notForGraduation,
+      medNuAffiliationDeclared,
+      notPreviouslyClaimed,
       requestType,
       articleTitle,
       journalName,
@@ -1385,6 +1422,10 @@ app.put('/api/rewards/:id', async (c) => {
     if (idCardNo !== undefined) { updates.push('idCardNo = ?'); params.push(idCardNo); }
     if (pdpaConsentAccepted !== undefined) { updates.push('pdpaConsentAccepted = ?'); params.push(pdpaConsentAccepted ? 1 : 0); }
     if (pdpaConsentDate !== undefined) { updates.push('pdpaConsentDate = ?'); params.push(pdpaConsentDate); }
+    if (within24Months !== undefined) { updates.push('within24Months = ?'); params.push(within24Months ? 1 : 0); }
+    if (notForGraduation !== undefined) { updates.push('notForGraduation = ?'); params.push(notForGraduation ? 1 : 0); }
+    if (medNuAffiliationDeclared !== undefined) { updates.push('medNuAffiliationDeclared = ?'); params.push(medNuAffiliationDeclared ? 1 : 0); }
+    if (notPreviouslyClaimed !== undefined) { updates.push('notPreviouslyClaimed = ?'); params.push(notPreviouslyClaimed ? 1 : 0); }
     if (requestType !== undefined) { updates.push('requestType = ?'); params.push(requestType); }
     if (articleTitle !== undefined) { updates.push('articleTitle = ?'); params.push(articleTitle); }
     if (journalName !== undefined) { updates.push('journalName = ?'); params.push(journalName); }

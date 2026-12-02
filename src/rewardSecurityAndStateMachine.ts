@@ -674,6 +674,21 @@ export function validateAndNormalizeApplicationCreate(
   }
 
   const finalStatus = rawStatus === 'draft' ? 'draft' : rawStatus;
+  if (finalStatus !== 'draft' && finalStatus !== 'trash') {
+    const allQualificationsOk =
+      Boolean(body.within24Months) &&
+      Boolean(body.notForGraduation) &&
+      Boolean(body.medNuAffiliationDeclared) &&
+      Boolean(body.notPreviouslyClaimed);
+    const pdpaOk = Boolean(body.pdpaConsentAccepted);
+    if (!allQualificationsOk || !pdpaOk) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'กรุณาตรวจสอบและรับรองคุณสมบัติผู้ขอรับทุนให้ครบทั้ง 4 ข้อ รวมถึงให้ความยินยอม PDPA Consent ในหน้าแบบฟอร์มก่อนส่งคำขอ',
+      };
+    }
+  }
   const finalStep = alignStepToStatusServer(finalStatus, body.currentStep ?? (finalStatus === 'draft' ? 1 : 2));
 
   let quartile = String(body.quartile || 'Q1');
@@ -812,7 +827,20 @@ export function validateAndNormalizeApplicationUpdate(
     }
     nextStep = 1;
   } else if (prevStatus === 'draft' && nextStatus === 'submitted') {
-    // Submitting a draft
+    // Submitting a draft -> enforce complete qualification declarations & PDPA consent
+    const effWithin24 = body.within24Months !== undefined ? Boolean(body.within24Months) : Boolean(existingRow.within24Months);
+    const effNotGrad = body.notForGraduation !== undefined ? Boolean(body.notForGraduation) : Boolean(existingRow.notForGraduation);
+    const effMedNu = body.medNuAffiliationDeclared !== undefined ? Boolean(body.medNuAffiliationDeclared) : Boolean(existingRow.medNuAffiliationDeclared);
+    const effNotPrev = body.notPreviouslyClaimed !== undefined ? Boolean(body.notPreviouslyClaimed) : Boolean(existingRow.notPreviouslyClaimed);
+    const effPdpa = body.pdpaConsentAccepted !== undefined ? Boolean(body.pdpaConsentAccepted) : Boolean(existingRow.pdpaConsentAccepted);
+
+    if (!effWithin24 || !effNotGrad || !effMedNu || !effNotPrev || !effPdpa) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'ไม่สามารถส่งคำขอได้: กรุณาเปิดแบบฟอร์มเพื่อยืนยันการรับรองคุณสมบัติผู้ขอรับทุนให้ครบทั้ง 4 ข้อ และให้ความยินยอม PDPA Consent ก่อนส่งบันทึกคำขอ',
+      };
+    }
     nextStep = 2;
   } else if (hasExplicitStep || hasExplicitStatus) {
     // 3. Synchronize status <-> currentStep
