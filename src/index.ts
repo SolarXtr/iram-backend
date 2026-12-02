@@ -3631,6 +3631,152 @@ async function ensureNuDisbursementTable(db: any) {
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_nu_disb_user_id ON irNuDisbursement (researcherUserId)').run().catch(() => {});
 }
 
+function normalizeNuArticleKeyServer(title?: string | null): string {
+  if (!title) return '';
+  return String(title)
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0E00-\u0E7F]/g, '');
+}
+
+function normalizeNuTrackingKeyServer(trackingNo?: string | null): string {
+  if (!trackingNo) return '';
+  return String(trackingNo).trim().toUpperCase();
+}
+
+function getNuStatusRankServer(status?: string | null, isNuPaidConfirmed?: boolean | number | null): number {
+  const s = String(status || '').trim();
+  if (Boolean(isNuPaidConfirmed) || s.includes('จ่ายเงินแล้ว')) return 5;
+  if (s.includes('ส่งการเงินรวมศูนย์')) return 4;
+  if (s.includes('อนุมัติแล้ว')) return 3;
+  if (s.includes('จัดส่งเอกสาร') || s.includes('เข้าระบบ') || s.includes('อยู่ระหว่าง')) return 2;
+  if (s.includes('ไม่อนุมัติ')) return 1;
+  return 0;
+}
+
+function isSameNuIdentityServer(a: any, b: any): boolean {
+  if (a?.id && b?.id && String(a.id) === String(b.id)) return true;
+
+  const fyA = Number(a?.fiscalYear) || 2570;
+  const fyB = Number(b?.fiscalYear) || 2570;
+  if (fyA !== fyB) return false;
+
+  // Only match via matchedFacultyTrackingNo when present (or fallback to facultyTrackingNo if matchedFacultyTrackingNo is empty)
+  const trackA = normalizeNuTrackingKeyServer(a?.matchedFacultyTrackingNo || a?.facultyTrackingNo);
+  const trackB = normalizeNuTrackingKeyServer(b?.matchedFacultyTrackingNo || b?.facultyTrackingNo);
+  if (trackA && trackB && trackA === trackB) {
+    return true;
+  }
+
+  const titleA = normalizeNuArticleKeyServer(a?.articleTitle);
+  const titleB = normalizeNuArticleKeyServer(b?.articleTitle);
+  if (titleA.length >= 12 && titleA === titleB) {
+    return true;
+  }
+
+  return false;
+}
+
+function pickEarliestIsoDateServer(dateA?: string | null, dateB?: string | null): string {
+  const cleanA = String(dateA || '').trim();
+  const cleanB = String(dateB || '').trim();
+  const validA = /^\d{4}-\d{2}-\d{2}$/.test(cleanA);
+  const validB = /^\d{4}-\d{2}-\d{2}$/.test(cleanB);
+  if (validA && validB) return cleanA <= cleanB ? cleanA : cleanB;
+  if (validA) return cleanA;
+  if (validB) return cleanB;
+  return cleanA || cleanB || '';
+}
+
+function pickCanonicalNuIdServer(idA: string, idB: string): string {
+  const isAutoA = idA.startsWith('nu-auto-') || idA.startsWith('nu-import-');
+  const isAutoB = idB.startsWith('nu-auto-') || idB.startsWith('nu-import-');
+  if (!isAutoA && isAutoB) return idA;
+  if (isAutoA && !isAutoB) return idB;
+  return idA <= idB ? idA : idB;
+}
+
+function mergeDuplicateNuRowsServer(first: any, second: any): any {
+  const rank1 = getNuStatusRankServer(first.status, first.isNuPaidConfirmed);
+  const rank2 = getNuStatusRankServer(second.status, second.isNuPaidConfirmed);
+
+  const primary =
+    rank2 > rank1 || (rank2 === rank1 && String(second.updatedAt || '') > String(first.updatedAt || ''))
+      ? second
+      : first;
+  const secondary = primary === first ? second : first;
+
+  const rewardAmount = Math.max(Number(primary.rewardAmount) || 0, Number(secondary.rewardAmount) || 0);
+  const pageChargeAmount = Math.max(Number(primary.pageChargeAmount) || 0, Number(secondary.pageChargeAmount) || 0);
+  const calcSum = rewardAmount + pageChargeAmount;
+  const totalAmount =
+    calcSum > 0 ? calcSum : Math.max(Number(primary.totalAmount) || 0, Number(secondary.totalAmount) || 0);
+
+  const facultyRewardAmount = Math.max(
+    Number(primary.facultyRewardAmount) || 0,
+    Number(secondary.facultyRewardAmount) || 0
+  );
+  const facultyPageChargeAmount = Math.max(
+    Number(primary.facultyPageChargeAmount) || 0,
+    Number(secondary.facultyPageChargeAmount) || 0
+  );
+  const calcFacSum = facultyRewardAmount + facultyPageChargeAmount;
+  const facultyTotalAmount =
+    calcFacSum > 0
+      ? calcFacSum
+      : Math.max(Number(primary.facultyTotalAmount) || 0, Number(secondary.facultyTotalAmount) || 0);
+
+  const mergedNotes =
+    primary.notes && secondary.notes && primary.notes !== secondary.notes
+      ? `${primary.notes} | ${secondary.notes}`
+      : primary.notes || secondary.notes || null;
+
+  const isPaid =
+    Boolean(primary.isNuPaidConfirmed) ||
+    Boolean(secondary.isNuPaidConfirmed) ||
+    String(primary.status || '').includes('จ่ายเงินแล้ว');
+
+  const nowDate = new Date().toISOString().split('T')[0];
+
+  return {
+    ...secondary,
+    ...primary,
+    id: pickCanonicalNuIdServer(String(first.id), String(second.id)),
+    researcherUserId: primary.researcherUserId || secondary.researcherUserId || null,
+    researcherName: primary.researcherName || secondary.researcherName || '',
+    articleTitle:
+      String(primary.articleTitle || '').length >= String(secondary.articleTitle || '').length
+        ? primary.articleTitle
+        : secondary.articleTitle,
+    department: primary.department || secondary.department || 'คณะแพทยศาสตร์',
+    submissionDate: pickEarliestIsoDateServer(first.submissionDate, second.submissionDate),
+    claimType: primary.claimType || secondary.claimType || 'รางวัลการตีพิมพ์และ Page Charge',
+    status: primary.status || secondary.status || 'อยู่ระหว่างการจัดส่งเอกสาร',
+    approvedDate: primary.approvedDate || secondary.approvedDate || null,
+    paymentDate: primary.paymentDate || secondary.paymentDate || null,
+    rewardAmount,
+    pageChargeAmount,
+    totalAmount,
+    fiscalYear: Number(primary.fiscalYear || secondary.fiscalYear) || 2570,
+    matchedFacultyTrackingNo: primary.matchedFacultyTrackingNo || secondary.matchedFacultyTrackingNo || null,
+    facultyTrackingNo: primary.facultyTrackingNo || secondary.facultyTrackingNo || null,
+    facultyStatus:
+      primary.facultyStatus === 'paid' || secondary.facultyStatus === 'paid'
+        ? 'paid'
+        : primary.facultyStatus || secondary.facultyStatus || null,
+    disbursementVoucherNo: primary.disbursementVoucherNo || secondary.disbursementVoucherNo || null,
+    facultyPaymentDate: primary.facultyPaymentDate || secondary.facultyPaymentDate || null,
+    facultyRewardAmount,
+    facultyPageChargeAmount,
+    facultyTotalAmount,
+    nuDisbursementVoucherNo: primary.nuDisbursementVoucherNo || secondary.nuDisbursementVoucherNo || null,
+    isNuPaidConfirmed: isPaid ? 1 : 0,
+    fileDownloadUrl: primary.fileDownloadUrl || secondary.fileDownloadUrl || null,
+    notes: mergedNotes,
+    createdAt: pickEarliestIsoDateServer(first.createdAt, second.createdAt) || nowDate,
+    updatedAt: nowDate,
+  };
+}
+
 // 1. Get all NU Disbursement Records (Authenticated @nu.ac.th users only)
 app.get('/api/nu-disbursements', async (c) => {
   try {
@@ -3661,7 +3807,123 @@ app.get('/api/nu-disbursements', async (c) => {
   }
 });
 
-// 2. Upsert single or bulk NU Disbursement Records (Staff / Admin ONLY after initial seed)
+// 1.5 Smart-Merge & Deduplicate Same-Fiscal-Year Duplicate NU Disbursement Rows (Staff / Admin ONLY)
+app.post('/api/nu-disbursements/deduplicate', async (c) => {
+  try {
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
+    const role = authRes.context.effectiveRole;
+    if (role !== 'admin' && role !== 'coordinator') {
+      return c.json({ error: 'เฉพาะผู้ดูแลระบบหรือเจ้าหน้าที่งานวิจัยเท่านั้นที่มีสิทธิ์ยุบรวมรายการซ้ำ' }, 403);
+    }
+
+    await ensureNuDisbursementTable(c.env.DB);
+    const { results } = await c.env.DB.prepare(
+      'SELECT * FROM irNuDisbursement ORDER BY submissionDate ASC, createdAt ASC'
+    ).all();
+    const allRows: any[] = results || [];
+
+    const groups: any[][] = [];
+    for (const row of allRows) {
+      const matchedGroup = groups.find((g) => isSameNuIdentityServer(g[0], row));
+      if (matchedGroup) {
+        matchedGroup.push(row);
+      } else {
+        groups.push([row]);
+      }
+    }
+
+    const dupGroups = groups.filter((g) => g.length > 1);
+    if (dupGroups.length === 0) {
+      return c.json({
+        status: 'already_clean',
+        mergedGroups: 0,
+        deletedCount: 0,
+        deletedIds: [],
+        totalBefore: allRows.length,
+        totalAfter: allRows.length,
+      });
+    }
+
+    const batchStatements: any[] = [];
+    const deletedIds: string[] = [];
+
+    const upsertSql = `
+      INSERT OR REPLACE INTO irNuDisbursement (
+        id, researcherUserId, researcherName, articleTitle, department, submissionDate, claimType, status,
+        approvedDate, paymentDate, rewardAmount, pageChargeAmount, totalAmount, fiscalYear,
+        matchedFacultyTrackingNo, facultyTrackingNo, facultyStatus, disbursementVoucherNo,
+        facultyPaymentDate, facultyRewardAmount, facultyPageChargeAmount, facultyTotalAmount,
+        nuDisbursementVoucherNo, isNuPaidConfirmed, fileDownloadUrl, notes, createdAt, updatedAt
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `;
+
+    for (const group of dupGroups) {
+      const merged = group.reduce((acc, item) => mergeDuplicateNuRowsServer(acc, item));
+      batchStatements.push(
+        c.env.DB.prepare(upsertSql).bind(
+          String(merged.id),
+          merged.researcherUserId || null,
+          String(merged.researcherName || ''),
+          String(merged.articleTitle || ''),
+          merged.department || 'คณะแพทยศาสตร์',
+          merged.submissionDate || '',
+          merged.claimType || 'รางวัลการตีพิมพ์และ Page Charge',
+          merged.status || 'อยู่ระหว่างการจัดส่งเอกสาร',
+          merged.approvedDate || null,
+          merged.paymentDate || null,
+          Number(merged.rewardAmount) || 0,
+          Number(merged.pageChargeAmount) || 0,
+          Number(merged.totalAmount) || 0,
+          Number(merged.fiscalYear) || 2570,
+          merged.matchedFacultyTrackingNo || null,
+          merged.facultyTrackingNo || null,
+          merged.facultyStatus || null,
+          merged.disbursementVoucherNo || null,
+          merged.facultyPaymentDate || null,
+          merged.facultyRewardAmount !== null && merged.facultyRewardAmount !== undefined ? Number(merged.facultyRewardAmount) : null,
+          merged.facultyPageChargeAmount !== null && merged.facultyPageChargeAmount !== undefined ? Number(merged.facultyPageChargeAmount) : null,
+          merged.facultyTotalAmount !== null && merged.facultyTotalAmount !== undefined ? Number(merged.facultyTotalAmount) : null,
+          merged.nuDisbursementVoucherNo || null,
+          merged.isNuPaidConfirmed ? 1 : 0,
+          merged.fileDownloadUrl || null,
+          merged.notes || null,
+          merged.createdAt,
+          merged.updatedAt
+        )
+      );
+
+      for (const row of group) {
+        if (String(row.id) !== String(merged.id)) {
+          deletedIds.push(String(row.id));
+          batchStatements.push(
+            c.env.DB.prepare('DELETE FROM irNuDisbursement WHERE id = ?').bind(String(row.id))
+          );
+        }
+      }
+    }
+
+    for (let i = 0; i < batchStatements.length; i += 50) {
+      await c.env.DB.batch(batchStatements.slice(i, i + 50));
+    }
+
+    return c.json({
+      status: 'deduplicated',
+      mergedGroups: dupGroups.length,
+      deletedCount: deletedIds.length,
+      deletedIds,
+      totalBefore: allRows.length,
+      totalAfter: allRows.length - deletedIds.length,
+    });
+  } catch (e: any) {
+    return c.json({ error: e.message }, 500);
+  }
+});
+
+// 2. Upsert single or bulk NU Disbursement Records with Server-Side Deduplication Guard (Staff / Admin ONLY after initial seed)
 app.post('/api/nu-disbursements', async (c) => {
   try {
     const authRes = await getRewardAuth(c);
@@ -3690,25 +3952,48 @@ app.post('/api/nu-disbursements', async (c) => {
       return c.json({ error: 'No valid disbursement records provided' }, 400);
     }
 
+    // 1. Deduplicate incoming payload itself
+    const dedupedIncoming: any[] = [];
+    for (const r of valid) {
+      const idx = dedupedIncoming.findIndex((item) => isSameNuIdentityServer(item, r));
+      if (idx >= 0) {
+        dedupedIncoming[idx] = mergeDuplicateNuRowsServer(dedupedIncoming[idx], r);
+      } else {
+        dedupedIncoming.push(r);
+      }
+    }
+
+    // 2. Match against existing D1 rows so re-imports or cross-browser saves reuse existing IDs instead of duplicating
+    const { results: existingRows } = await c.env.DB.prepare(
+      'SELECT id, researcherUserId, fiscalYear, matchedFacultyTrackingNo, facultyTrackingNo, articleTitle, submissionDate, createdAt FROM irNuDisbursement'
+    ).all();
+    const existingList: any[] = existingRows || [];
+
     const nowDate = new Date().toISOString().split('T')[0];
     const stmt = c.env.DB.prepare(`
       INSERT OR REPLACE INTO irNuDisbursement (
-        id, researcherName, articleTitle, department, submissionDate, claimType, status,
+        id, researcherUserId, researcherName, articleTitle, department, submissionDate, claimType, status,
         approvedDate, paymentDate, rewardAmount, pageChargeAmount, totalAmount, fiscalYear,
         matchedFacultyTrackingNo, facultyTrackingNo, facultyStatus, disbursementVoucherNo,
         facultyPaymentDate, facultyRewardAmount, facultyPageChargeAmount, facultyTotalAmount,
         nuDisbursementVoucherNo, isNuPaidConfirmed, fileDownloadUrl, notes, createdAt, updatedAt
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
-    const stmts = valid.map((r) =>
-      stmt.bind(
-        String(r.id),
+    const stmts = dedupedIncoming.map((r) => {
+      const matchedExisting = existingList.find((ex) => isSameNuIdentityServer(ex, r));
+      const targetId = matchedExisting ? String(matchedExisting.id) : String(r.id);
+      const targetResearcherUserId = r.researcherUserId || matchedExisting?.researcherUserId || null;
+      const targetCreatedAt = matchedExisting?.createdAt || r.createdAt || nowDate;
+
+      return stmt.bind(
+        targetId,
+        targetResearcherUserId,
         String(r.researcherName || ''),
         String(r.articleTitle || ''),
         r.department || 'คณะแพทยศาสตร์',
-        r.submissionDate || '',
+        r.submissionDate || matchedExisting?.submissionDate || '',
         r.claimType || 'รางวัลการตีพิมพ์',
         r.status || 'อยู่ระหว่างการจัดส่งเอกสาร',
         r.approvedDate || null,
@@ -3729,23 +4014,23 @@ app.post('/api/nu-disbursements', async (c) => {
         r.isNuPaidConfirmed ? 1 : 0,
         r.fileDownloadUrl || null,
         r.notes || null,
-        r.createdAt || nowDate,
+        targetCreatedAt,
         r.updatedAt || nowDate
-      )
-    );
+      );
+    });
 
     // Execute in chunks of 50 to stay well within D1 batch limits
     for (let i = 0; i < stmts.length; i += 50) {
       await c.env.DB.batch(stmts.slice(i, i + 50));
     }
 
-    return c.json({ status: 'synced', count: valid.length });
+    return c.json({ status: 'synced', count: dedupedIncoming.length });
   } catch (e: any) {
     return c.json({ error: e.message }, 500);
   }
 });
 
-// 3. Update single NU Disbursement Record by ID (Staff / Admin ONLY)
+// 3. Update single NU Disbursement Record by ID with Duplicate Guard
 app.put('/api/nu-disbursements/:id', async (c) => {
   try {
     const authRes = await getRewardAuth(c);
@@ -3753,25 +4038,41 @@ app.put('/api/nu-disbursements/:id', async (c) => {
       return c.json({ error: authRes.error }, authRes.status);
     }
     const role = authRes.context.effectiveRole;
-    if (role !== 'admin' && role !== 'coordinator' && role !== 'finance') {
-      return c.json({ error: 'เฉพาะเจ้าหน้าที่งานวิจัย งานการเงิน หรือผู้ดูแลระบบเท่านั้นที่มีสิทธิ์แก้ไขข้อมูลเบิกจ่าย มน.' }, 403);
-    }
-    await ensureNuDisbursementTable(c.env.DB);
     const id = c.req.param('id');
     const r = await c.req.json();
+
+    const isSameDeptSec =
+      role === 'dept_secretary' &&
+      isSameDepartmentServer(authRes.context.effectiveUser.department, r.department);
+    if (role !== 'admin' && role !== 'coordinator' && role !== 'finance' && !isSameDeptSec) {
+      return c.json({ error: 'เฉพาะเจ้าหน้าที่งานวิจัย งานการเงิน เลขาภาควิชา หรือผู้ดูแลระบบเท่านั้นที่มีสิทธิ์แก้ไขข้อมูลเบิกจ่าย มน.' }, 403);
+    }
+
+    await ensureNuDisbursementTable(c.env.DB);
     const nowDate = new Date().toISOString().split('T')[0];
+
+    // Check if an existing row already represents this same claim in the same fiscal year
+    const { results: candidateRows } = await c.env.DB.prepare(
+      'SELECT id, researcherUserId, fiscalYear, matchedFacultyTrackingNo, facultyTrackingNo, articleTitle, createdAt FROM irNuDisbursement WHERE id = ? OR fiscalYear = ?'
+    ).bind(id, r.fiscalYear ? Number(r.fiscalYear) : 2570).all();
+
+    const exactRow = (candidateRows || []).find((row: any) => String(row.id) === id) as any;
+    const identityRow = (candidateRows || []).find((row: any) => isSameNuIdentityServer(row, { ...r, id })) as any;
+    const targetRow = exactRow || identityRow;
+    const targetId = targetRow ? String(targetRow.id) : id;
 
     await c.env.DB.prepare(`
       INSERT OR REPLACE INTO irNuDisbursement (
-        id, researcherName, articleTitle, department, submissionDate, claimType, status,
+        id, researcherUserId, researcherName, articleTitle, department, submissionDate, claimType, status,
         approvedDate, paymentDate, rewardAmount, pageChargeAmount, totalAmount, fiscalYear,
         matchedFacultyTrackingNo, facultyTrackingNo, facultyStatus, disbursementVoucherNo,
         facultyPaymentDate, facultyRewardAmount, facultyPageChargeAmount, facultyTotalAmount,
         nuDisbursementVoucherNo, isNuPaidConfirmed, fileDownloadUrl, notes, createdAt, updatedAt
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
-      id,
+      targetId,
+      r.researcherUserId || targetRow?.researcherUserId || null,
       String(r.researcherName || ''),
       String(r.articleTitle || ''),
       r.department || 'คณะแพทยศาสตร์',
@@ -3796,11 +4097,37 @@ app.put('/api/nu-disbursements/:id', async (c) => {
       r.isNuPaidConfirmed ? 1 : 0,
       r.fileDownloadUrl || null,
       r.notes || null,
-      r.createdAt || nowDate,
+      targetRow?.createdAt || r.createdAt || nowDate,
       nowDate
     ).run();
 
-    return c.json({ status: 'updated', id });
+    // Clean up any other duplicate row of the same identity if both existed prior to edit
+    if (exactRow && identityRow && String(exactRow.id) !== String(identityRow.id)) {
+      const strayId = String(exactRow.id) === targetId ? String(identityRow.id) : String(exactRow.id);
+      await c.env.DB.prepare('DELETE FROM irNuDisbursement WHERE id = ?').bind(strayId).run().catch(() => {});
+    }
+
+    return c.json({ status: 'updated', id: targetId });
+  } catch (e: any) {
+    return c.json({ error: e.message }, 500);
+  }
+});
+
+// 4. Delete single NU Disbursement Record by ID (Admin / Coordinator ONLY)
+app.delete('/api/nu-disbursements/:id', async (c) => {
+  try {
+    const authRes = await getRewardAuth(c);
+    if (!authRes.authenticated) {
+      return c.json({ error: authRes.error }, authRes.status);
+    }
+    const role = authRes.context.effectiveRole;
+    if (role !== 'admin' && role !== 'coordinator') {
+      return c.json({ error: 'เฉพาะผู้ดูแลระบบหรือเจ้าหน้าที่งานวิจัยเท่านั้นที่มีสิทธิ์ลบรายการเบิกจ่าย มน.' }, 403);
+    }
+    await ensureNuDisbursementTable(c.env.DB);
+    const id = c.req.param('id');
+    await c.env.DB.prepare('DELETE FROM irNuDisbursement WHERE id = ?').bind(id).run();
+    return c.json({ status: 'deleted', id });
   } catch (e: any) {
     return c.json({ error: e.message }, 500);
   }
