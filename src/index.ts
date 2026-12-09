@@ -1126,9 +1126,6 @@ app.post('/api/rewards', async (c) => {
       department = '',
       phone = '',
       email = '',
-      bankName = 'ธนาคารกรุงศรีอยุธยา สาขามหาวิทยาลัยนเรศวร',
-      bankAccountNo = '',
-      idCardNo = '',
       pdpaConsentAccepted = 0,
       pdpaConsentDate = '',
       within24Months = 0,
@@ -1219,7 +1216,7 @@ app.post('/api/rewards', async (c) => {
         WHERE id = ?
       `).bind(
         resolvedTrackingNo, Number(fiscalYear) || 2570, resolvedApplicantUserId, applicantName, academicPosition, department, phone, email,
-        bankName, bankAccountNo, idCardNo, pdpaConsentAccepted ? 1 : 0, pdpaConsentDate || '',
+        '', '', '', pdpaConsentAccepted ? 1 : 0, pdpaConsentDate || '',
         within24Months ? 1 : 0, notForGraduation ? 1 : 0, medNuAffiliationDeclared ? 1 : 0, notPreviouslyClaimed ? 1 : 0,
         requestType, articleTitle, journalName, journalScope, resolvedDatabase, quartile, isTier1Top10 ? 1 : 0,
         authorRole, articleType, issn, doi, volumeIssue, publishedDate,
@@ -1259,9 +1256,9 @@ app.post('/api/rewards', async (c) => {
       department ?? '',
       phone ?? '',
       email ?? '',
-      bankName ?? 'ธนาคารกรุงศรีอยุธยา สาขามหาวิทยาลัยนเรศวร',
-      bankAccountNo ?? '',
-      idCardNo ?? '',
+      '',
+      '',
+      '',
       pdpaConsentAccepted ? 1 : 0,
       pdpaConsentDate || '',
       within24Months ? 1 : 0,
@@ -1349,9 +1346,6 @@ app.put('/api/rewards/:id', async (c) => {
       department,
       phone,
       email,
-      bankName,
-      bankAccountNo,
-      idCardNo,
       pdpaConsentAccepted,
       pdpaConsentDate,
       within24Months,
@@ -1417,9 +1411,8 @@ app.put('/api/rewards/:id', async (c) => {
     if (department !== undefined) { updates.push('department = ?'); params.push(department); }
     if (phone !== undefined) { updates.push('phone = ?'); params.push(phone); }
     if (email !== undefined) { updates.push('email = ?'); params.push(email); }
-    if (bankName !== undefined) { updates.push('bankName = ?'); params.push(bankName); }
-    if (bankAccountNo !== undefined) { updates.push('bankAccountNo = ?'); params.push(bankAccountNo); }
-    if (idCardNo !== undefined) { updates.push('idCardNo = ?'); params.push(idCardNo); }
+    // PDPA Data Minimization: never persist bankName, bankAccountNo, or idCardNo
+    updates.push("bankName = ''", "bankAccountNo = ''", "idCardNo = ''");
     if (pdpaConsentAccepted !== undefined) { updates.push('pdpaConsentAccepted = ?'); params.push(pdpaConsentAccepted ? 1 : 0); }
     if (pdpaConsentDate !== undefined) { updates.push('pdpaConsentDate = ?'); params.push(pdpaConsentDate); }
     if (within24Months !== undefined) { updates.push('within24Months = ?'); params.push(within24Months ? 1 : 0); }
@@ -1872,9 +1865,9 @@ app.get('/api/users', async (c) => {
         orcid: row.orcid || undefined,
         phone: row.phone || '',
         email: row.email,
-        bankName: row.bankName || 'ธนาคารกรุงศรีอยุธยา สาขามหาวิทยาลัยนเรศวร',
-        bankAccountNo: row.bankAccountNo || '',
-        idCardNo: row.idCardNo || '',
+        bankName: '',
+        bankAccountNo: '',
+        idCardNo: '',
         role: primaryRole,
         roles: roles,
         isNuAccount: row.email?.toLowerCase().endsWith('@nu.ac.th') ?? true,
@@ -1957,9 +1950,9 @@ app.get('/api/users/profile/:email', async (c) => {
       orcid: row.orcid || undefined,
       phone: row.phone || '',
       email: row.email,
-      bankName: row.bankName || 'ธนาคารกรุงศรีอยุธยา สาขามหาวิทยาลัยนเรศวร',
-      bankAccountNo: row.bankAccountNo || '',
-      idCardNo: row.idCardNo || '',
+      bankName: '',
+      bankAccountNo: '',
+      idCardNo: '',
       role: primaryRole,
       roles: roles,
       isNuAccount: row.email?.toLowerCase().endsWith('@nu.ac.th') ?? true,
@@ -1986,9 +1979,6 @@ app.post('/api/users', async (c) => {
       administrativePosition = '',
       department = 'คณะแพทยศาสตร์ มหาวิทยาลัยนเรศวร',
       phone = '',
-      bankName = 'ธนาคารกรุงศรีอยุธยา สาขามหาวิทยาลัยนเรศวร',
-      bankAccountNo = '',
-      idCardNo = '',
       role = 'researcher',
       roles = ['researcher'],
       status = 'active',
@@ -2082,9 +2072,9 @@ app.post('/api/users', async (c) => {
         scopusAuthorId ?? null,
         orcid ?? null,
         phone,
-        bankName,
-        bankAccountNo,
-        idCardNo,
+        '',
+        '',
+        '',
         cleanRole,
         rolesJson,
         lastLoginAt,
@@ -2111,9 +2101,9 @@ app.post('/api/users', async (c) => {
         academicPosition,
         administrativePosition,
         phone,
-        bankName,
-        bankAccountNo,
-        idCardNo,
+        '',
+        '',
+        '',
         rolesJson,
         lastLoginAt,
         titleTh ?? null,
@@ -2157,9 +2147,6 @@ app.put('/api/users/profile/:id', async (c) => {
       scopusAuthorId,
       orcid,
       phone,
-      bankName,
-      bankAccountNo,
-      idCardNo,
       role,
       roles,
       status,
@@ -2242,9 +2229,8 @@ app.put('/api/users/profile/:id', async (c) => {
     if (scopusAuthorId !== undefined) { updates.push('scopusAuthorId = ?'); params.push(scopusAuthorId); }
     if (orcid !== undefined) { updates.push('orcid = ?'); params.push(orcid); }
     if (phone !== undefined) { updates.push('phone = ?'); params.push(phone); }
-    if (bankName !== undefined) { updates.push('bankName = ?'); params.push(bankName); }
-    if (bankAccountNo !== undefined) { updates.push('bankAccountNo = ?'); params.push(bankAccountNo); }
-    if (idCardNo !== undefined) { updates.push('idCardNo = ?'); params.push(idCardNo); }
+    // PDPA Data Minimization: clear any stored bankName, bankAccountNo, or idCardNo on profile update
+    updates.push("bankName = ''", "bankAccountNo = ''", "idCardNo = ''");
     const callerIsAdmin = Boolean(optCtx && optCtx.realActor.roles.includes('admin'));
     const callerIsSameDeptSec = Boolean(
       optCtx &&

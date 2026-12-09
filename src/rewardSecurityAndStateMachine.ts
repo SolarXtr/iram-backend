@@ -417,49 +417,23 @@ export function canActorViewApplicationRow(ctx: RewardAuthContext, appRow: any):
   return isOwner;
 }
 
-export function sanitizeApplicationRowForPDPA(ctx: RewardAuthContext, appRow: any): any {
-  const role = ctx.effectiveRole;
-  const isOwner = isApplicationOwnedByActor(ctx.effectiveUser, appRow);
-  const canSeeFullPII =
-    isOwner ||
-    role === 'admin' ||
-    role === 'finance' ||
-    role === 'coordinator' ||
-    (role === 'dept_secretary' && isSameDepartmentServer(ctx.effectiveUser.department, appRow.department));
-
-  if (canSeeFullPII) {
-    return appRow;
-  }
-
+export function sanitizeApplicationRowForPDPA(_ctx: RewardAuthContext, appRow: any): any {
+  // PDPA Data Minimization: National ID and Bank Account fields are discontinued across all API responses
   return {
     ...appRow,
-    idCardNo: maskThaiCitizenIdServer(appRow.idCardNo),
-    bankAccountNo: maskBankAccountNoServer(appRow.bankAccountNo),
+    bankName: '',
+    bankAccountNo: '',
+    idCardNo: '',
   };
 }
 
-export function sanitizeUserRowForPDPA(ctx: RewardAuthContext | null, userRow: any): any {
-  if (ctx) {
-    const role = ctx.effectiveRole;
-    const isSelf =
-      (userRow.email && String(userRow.email).trim().toLowerCase() === ctx.effectiveUser.email) ||
-      (userRow.id && userRow.id === ctx.effectiveUser.id);
-    const isStaffPrivilege =
-      role === 'admin' ||
-      role === 'finance' ||
-      role === 'coordinator' ||
-      ctx.realActor.roles.includes('admin') ||
-      (role === 'dept_secretary' && isSameDepartmentServer(ctx.effectiveUser.department, userRow.department));
-
-    if (isSelf || isStaffPrivilege) {
-      return userRow;
-    }
-  }
-
+export function sanitizeUserRowForPDPA(_ctx: RewardAuthContext | null, userRow: any): any {
+  // PDPA Data Minimization: National ID and Bank Account fields are discontinued across all API responses
   return {
     ...userRow,
-    idCardNo: userRow.idCardNo ? maskThaiCitizenIdServer(userRow.idCardNo) : '',
-    bankAccountNo: userRow.bankAccountNo ? maskBankAccountNoServer(userRow.bankAccountNo) : '',
+    bankName: '',
+    bankAccountNo: '',
+    idCardNo: '',
   };
 }
 
