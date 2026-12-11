@@ -954,78 +954,196 @@ app.get('/api/rewards/check-duplicate', async (c) => {
   }
 });
 
+const DEFAULT_FACULTY_ANNUAL_BUDGET = 5_000_000;
+const FACULTY_ANNUAL_BUDGET_BY_YEAR: Record<number, number> = {
+  2570: 5_000_000,
+  2569: 5_000_000,
+  2568: 5_000_000,
+};
+
+function getCurrentThaiFiscalYearServer(now: Date = new Date()): number {
+  const bkkTime = new Date(now.getTime() + 7 * 60 * 60 * 1000);
+  const year = bkkTime.getUTCFullYear();
+  const month = bkkTime.getUTCMonth() + 1;
+  return month >= 10 ? year + 544 : year + 543;
+}
+
+function resolveAppFiscalYearServer(row: any, fallbackFy: number): number {
+  const explicit = Number(row?.fiscalYear);
+  if (Number.isFinite(explicit) && explicit > 2500) return explicit;
+  const track = String(row?.trackingNo || '');
+  const m = track.match(/^AWP(\d{2})-/i);
+  if (m) return 2500 + parseInt(m[1], 10);
+  const dateStr = String(row?.createdAt || row?.publishedDate || '');
+  if (dateStr) {
+    const d = new Date(dateStr);
+    if (!isNaN(d.getTime())) {
+      const y = d.getFullYear();
+      const mo = d.getMonth() + 1;
+      if (y >= 2020 && y <= 2035) return mo >= 10 ? y + 544 : y + 543;
+    }
+  }
+  return fallbackFy;
+}
+
+function buildPublicBucketSummary(rows: any[], allocatedBudget: number) {
+  let totalApplications = 0;
+  let totalRequestedAmount = 0;
+  let paidAmount = 0;
+  let paidCount = 0;
+  let approvedPendingAmount = 0;
+  let approvedPendingCount = 0;
+  let underReviewAmount = 0;
+  let underReviewCount = 0;
+  let pendingAmount = 0;
+  let pendingCount = 0;
+  let rewardAmount = 0;
+  let pageChargeAmount = 0;
+
+  const quartileCounts: Record<string, number> = {
+    Q1_Tier1: 0,
+    Q1: 0,
+    Q2: 0,
+    Q3: 0,
+    Q4: 0,
+    TCI_1: 0,
+    TCI_2: 0,
+  };
+
+  for (const a of rows) {
+    totalApplications++;
+    const tot = Number(a.totalClaimedAmount) || 0;
+    const actualPaid = Number(a.actualPaidAmount) || 0;
+    const rew = Number(a.claimedRewardAmount) || 0;
+    const page =
+      a.approvedPageChargeAmount !== null && a.approvedPageChargeAmount !== undefined
+        ? Number(a.approvedPageChargeAmount) || 0
+        : Number(a.claimedPageChargeAmount) || 0;
+    const step = Number(a.currentStep) || 1;
+    const status = String(a.status || 'submitted');
+    const isPaid = a.paymentStatus === 'transferred' || status === 'paid' || status === 'closed' || step >= 18;
+    const isApprovedPending =
+      !isPaid && (status === 'dean_approved' || status === 'finance_processing' || step >= 7);
+
+    totalRequestedAmount += tot;
+    rewardAmount += rew;
+    pageChargeAmount += page;
+
+    if (isPaid) {
+      paidCount++;
+      paidAmount += actualPaid > 0 ? actualPaid : tot;
+    } else if (isApprovedPending) {
+      approvedPendingCount++;
+      approvedPendingAmount += tot;
+      pendingCount++;
+      pendingAmount += tot;
+    } else {
+      underReviewCount++;
+      underReviewAmount += tot;
+      pendingCount++;
+      pendingAmount += tot;
+    }
+
+    const rawQ = String(a.quartile || '');
+    const isTop10 = Boolean(a.isTier1Top10);
+    if (rawQ === 'Q1_Tier1' || (rawQ === 'Q1' && isTop10)) {
+      quartileCounts.Q1_Tier1++;
+    } else if (rawQ && quartileCounts[rawQ] !== undefined) {
+      quartileCounts[rawQ]++;
+    }
+  }
+
+  const committedAmount = paidAmount + approvedPendingAmount;
+  const committedCount = paidCount + approvedPendingCount;
+  const remainingBudget = allocatedBudget - committedAmount;
+  const projectedRemainingBudget = allocatedBudget - (committedAmount + underReviewAmount);
+
+  return {
+    allocatedBudget,
+    totalApplications,
+    totalRequestedAmount,
+    committedAmount,
+    committedCount,
+    paidAmount,
+    paidCount,
+    approvedPendingAmount,
+    approvedPendingCount,
+    underReviewAmount,
+    underReviewCount,
+    pendingAmount,
+    pendingCount,
+    remainingBudget,
+    projectedRemainingBudget,
+    rewardAmount,
+    pageChargeAmount,
+    quartileCounts,
+  };
+}
+
 // 1.1 Public Aggregate Summary (For Dashboard & Guest overview without leaking PII)
 app.get('/api/rewards/public-summary', async (c) => {
   try {
+    const currentFy = getCurrentThaiFiscalYearServer();
+    const requestedFyParam = c.req.query('fiscalYear');
     const { results } = await c.env.DB.prepare(`
       SELECT 
-        status, 
-        totalClaimedAmount, 
-        actualPaidAmount, 
-        claimedRewardAmount, 
-        claimedPageChargeAmount, 
-        quartile
+        trackingNo,
+        fiscalYear,
+        status,
+        currentStep,
+        paymentStatus,
+        totalClaimedAmount,
+        actualPaidAmount,
+        claimedRewardAmount,
+        claimedPageChargeAmount,
+        approvedPageChargeAmount,
+        quartile,
+        isTier1Top10,
+        createdAt,
+        publishedDate
       FROM irRewardApplication
-      WHERE status != 'draft'
+      WHERE status NOT IN ('draft', 'trash', 'rejected')
     `).all();
 
-    const apps = results || [];
+    const apps = (results || []) as any[];
+    const groupedByYear = new Map<number, any[]>();
+    groupedByYear.set(currentFy, []);
+    groupedByYear.set(currentFy - 1, []);
 
-    let totalApplications = apps.length;
-    let totalRequestedAmount = 0;
-    let paidAmount = 0;
-    let paidCount = 0;
-    let pendingAmount = 0;
-    let pendingCount = 0;
-    let rewardAmount = 0;
-    let pageChargeAmount = 0;
-
-    const quartileCounts: Record<string, number> = {
-      Q1_Tier1: 0,
-      Q1: 0,
-      Q2: 0,
-      Q3: 0,
-      Q4: 0,
-      TCI_1: 0,
-      TCI_2: 0,
-    };
-
-    for (const a of apps) {
-      const tot = Number(a.totalClaimedAmount) || 0;
-      const actualPaid = Number(a.actualPaidAmount) || 0;
-      const rew = Number(a.claimedRewardAmount) || 0;
-      const page = Number(a.claimedPageChargeAmount) || 0;
-
-      totalRequestedAmount += tot;
-      rewardAmount += rew;
-      pageChargeAmount += page;
-
-      if (a.status === 'paid') {
-        paidCount++;
-        paidAmount += (actualPaid > 0 ? actualPaid : tot);
-      } else {
-        pendingCount++;
-        pendingAmount += tot;
-      }
-
-      const q = String((a as any).quartile || '');
-      if (q && quartileCounts[q] !== undefined) {
-        quartileCounts[q]++;
-      } else if (q === 'Q1') {
-        quartileCounts.Q1++;
-      }
+    for (const row of apps) {
+      const fy = resolveAppFiscalYearServer(row, currentFy);
+      if (!groupedByYear.has(fy)) groupedByYear.set(fy, []);
+      groupedByYear.get(fy)!.push(row);
     }
 
+    const availableYears = Array.from(groupedByYear.keys()).sort((a, b) => b - a);
+    const byFiscalYear: Record<string, ReturnType<typeof buildPublicBucketSummary>> = {};
+    let totalMultiYearAllocated = 0;
+
+    for (const fy of availableYears) {
+      const fyBudget = FACULTY_ANNUAL_BUDGET_BY_YEAR[fy] ?? DEFAULT_FACULTY_ANNUAL_BUDGET;
+      const rowsForFy = groupedByYear.get(fy) || [];
+      if (rowsForFy.length > 0 || fy === currentFy) {
+        totalMultiYearAllocated += fyBudget;
+      }
+      byFiscalYear[String(fy)] = buildPublicBucketSummary(rowsForFy, fyBudget);
+    }
+    byFiscalYear.all = buildPublicBucketSummary(
+      apps,
+      totalMultiYearAllocated || DEFAULT_FACULTY_ANNUAL_BUDGET
+    );
+
+    const targetKey =
+      requestedFyParam && byFiscalYear[requestedFyParam]
+        ? requestedFyParam
+        : String(currentFy);
+    const primarySummary = byFiscalYear[targetKey] || byFiscalYear.all;
+
     const payload = {
-      totalApplications,
-      totalRequestedAmount,
-      paidAmount,
-      paidCount,
-      pendingAmount,
-      pendingCount,
-      rewardAmount,
-      pageChargeAmount,
-      quartileCounts,
+      ...primarySummary,
+      fiscalYear: targetKey === 'all' ? 'all' : Number(targetKey),
+      availableFiscalYears: availableYears,
+      byFiscalYear,
     };
 
     c.header('Cache-Control', 'public, max-age=60, s-maxage=60');
